@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
-import { createRequestTransform, getPath, resolveValue, setPath } from "../src/middleware/transform.ts";
+import { getPath, resolveValue, setPath } from "../src/middleware/transform.ts";
 import { send, startGateway, startMockUpstream, type MockUpstream, type RunningGateway } from "./helpers.ts";
 
 interface Echo {
@@ -218,20 +218,6 @@ describe("transform helpers", () => {
     const target: Record<string, unknown> = {};
     setPath(target, "a.b.c", 1);
     assert.deepEqual(target, { a: { b: { c: 1 } } });
-  });
-
-  it("setPath rejects prototype-polluting segments", () => {
-    for (const path of ["__proto__.polluted", "a.constructor.prototype.polluted", "prototype"]) {
-      assert.throws(() => setPath({}, path, true), /forbidden segment/);
-    }
-    assert.equal((Object.prototype as Record<string, unknown>)["polluted"], undefined);
-  });
-
-  it("createRequestTransform refuses a polluting mapping at startup", () => {
-    assert.throws(
-      () => createRequestTransform({ headers: { add: {}, remove: [] }, bodyMapping: { "__proto__.x": "y" } }),
-      /forbidden segment/,
-    );
   });
 
   it("getPath returns undefined for missing or non-object paths", () => {

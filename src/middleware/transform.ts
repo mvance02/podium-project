@@ -8,9 +8,6 @@ type JsonObject = Record<string, unknown>;
 
 const LITERAL_PREFIX = "$literal:";
 
-/** Path segments that would let a config write onto Object.prototype. */
-const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
-
 /**
  * Rewrites the request right before it is forwarded: header add/remove, then an
  * optional body mapping. The mapping is a projection - the upstream receives a
@@ -22,8 +19,6 @@ const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 export function createRequestTransform(config: RequestTransformConfig | null): Middleware | null {
   if (config === null) return null;
   const { headers, bodyMapping } = config;
-  // Fail at startup, not per request, if the mapping could pollute prototypes.
-  for (const dest of Object.keys(bodyMapping ?? {})) assertSafePath(dest);
 
   return async (ctx, next) => {
     const values: DynamicValues = {
@@ -124,11 +119,10 @@ export function getPath(source: unknown, path: string): unknown {
 
 /**
  * Writes `value` at a dot-path, creating (or replacing non-object) intermediate
- * objects. Throws on `__proto__` / `constructor` / `prototype` segments, which
- * would otherwise let a mapping modify Object.prototype for the whole process.
+ * objects. Paths come only from config, where load.ts already rejects
+ * `__proto__` / `constructor` / `prototype` segments, so no per-request check.
  */
 export function setPath(target: JsonObject, path: string, value: unknown): void {
-  assertSafePath(path);
   const segments = path.split(".");
   const last = segments.pop() as string;
   let current = target;
@@ -138,11 +132,6 @@ export function setPath(target: JsonObject, path: string, value: unknown): void 
     current = current[segment] as JsonObject;
   }
   current[last] = value;
-}
-
-function assertSafePath(path: string): void {
-  const bad = path.split(".").find((segment) => FORBIDDEN_SEGMENTS.has(segment));
-  if (bad !== undefined) throw new Error(`transform path "${path}" contains forbidden segment "${bad}"`);
 }
 
 /** Removes first, then adds, so a header can be replaced by listing it in both. */

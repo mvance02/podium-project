@@ -42,12 +42,15 @@ describe("config hardening (values that are valid YAML but unsafe at runtime)", 
   });
 
   it("rejects prototype-polluting body mapping destinations as a config error", () => {
-    const yaml = withRoute(`    upstream: { url: "http://x" }
+    // load.ts is the only guard: transform.ts trusts validated config and does not re-check per request.
+    for (const dest of ["__proto__.polluted", "a.constructor.prototype.polluted", "prototype"]) {
+      const yaml = withRoute(`    upstream: { url: "http://x" }
     request_transform:
       body:
-        mapping: { "__proto__.polluted": "userId" }
+        mapping: { "${dest}": "userId" }
 `);
-    assert.match(problemsOf(yaml), /forbidden segment/);
+      assert.match(problemsOf(yaml), /forbidden segment/, dest);
+    }
   });
 
   it("normalizes route paths into the same canonical form as requests", () => {
