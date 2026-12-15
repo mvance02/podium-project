@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { parseConfig } from "../src/config/load.ts";
@@ -74,6 +75,28 @@ routes:
     }
   });
 
+  it("answers HEAD with the upstream's Content-Length and no body", async () => {
+    const head = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-length": "1234" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => head.listen(0, "127.0.0.1", resolve));
+    const gw = await startGateway(`
+routes:
+  - path: "/h"
+    methods: ["HEAD"]
+    upstream: { url: "http://127.0.0.1:${(head.address() as AddressInfo).port}" }
+`);
+    try {
+      const res = await send(`${gw.url}/h/file`, { method: "HEAD" });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-length"), "1234");
+    } finally {
+      await gw.close();
+      await new Promise((resolve) => head.close(resolve));
+    }
+  });
+
   it("logs one traceable line per request without the query string", async () => {
     const entries: Record<string, unknown>[] = [];
     const gateway = createGateway(parseConfig(routes()).config, { log: (entry) => entries.push(entry) });
@@ -89,6 +112,8 @@ routes:
       assert.equal(entry["path"], "/dead/reset");
       assert.equal(entry["route"], "/dead");
       assert.match(String(entry["reason"]), /ECONNREFUSED/);
+      assert.equal(entry["upstream"], "http://127.0.0.1:1");
+      assert.equal(entry["attempts"], 1);
       assert.ok(!JSON.stringify(entry).includes("SECRET"));
     } finally {
       await gateway.close();
