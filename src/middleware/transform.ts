@@ -57,6 +57,8 @@ export function createResponseTransform(config: ResponseTransformConfig | null):
 
     const response = ctx.response;
     if (response?.source !== "upstream") return;
+    // Decided on the upstream's own headers, before a header transform can hide them.
+    const wrap = envelope !== null && canEnvelope(ctx.method, response.status, response.headers);
     const values: DynamicValues = {
       $request_time: ctx.requestTime.toISOString(),
       $response_time: new Date().toISOString(),
@@ -65,11 +67,34 @@ export function createResponseTransform(config: ResponseTransformConfig | null):
     };
     applyHeaderTransform(response.headers, headers, values);
 
-    if (envelope !== null) {
+    if (wrap) {
       response.body = Buffer.from(JSON.stringify(renderTemplate(envelope, values)));
       response.headers["content-type"] = "application/json";
+      // Both describe the upstream's bytes; kept, they would make clients reject or mis-cache the new body.
+      delete response.headers["etag"];
+      delete response.headers["content-md5"];
     }
   };
+}
+
+/**
+ * Whether an envelope can replace this response's body. Responses that must not
+ * carry a body (HEAD, 1xx, 204, 304) would break HTTP framing if given one. An
+ * encoded body (the upstream ignored our dropped accept-encoding) cannot be
+ * safely re-wrapped: we would have to decompress arbitrary codings, so passing
+ * it through untouched keeps the client working at the cost of the envelope.
+ */
+function canEnvelope(method: string, status: number, headers: HeaderMap): boolean {
+  const bodiless = method === "HEAD" || status < 200 || status === 204 || status === 304;
+  return !bodiless && !isEncoded(headers);
+}
+
+/** True when content-encoding lists any coding other than `identity`. */
+function isEncoded(headers: HeaderMap): boolean {
+  const raw = headers["content-encoding"];
+  if (raw === undefined) return false;
+  const codings = [raw].flat().join(",").split(",").map((c) => c.trim().toLowerCase());
+  return codings.some((coding) => coding !== "" && coding !== "identity");
 }
 
 /**

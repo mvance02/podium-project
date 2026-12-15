@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 import { createRequestTransform, getPath, resolveValue, setPath } from "../src/middleware/transform.ts";
 import { send, startGateway, startMockUpstream, type MockUpstream, type RunningGateway } from "./helpers.ts";
 
@@ -120,6 +123,93 @@ routes:
     assert.equal(body["error"], "upstream_timeout");
     assert.equal(body["data"], undefined);
     assert.equal(res.headers.get("x-served-by"), null);
+  });
+});
+
+/**
+ * An upstream that ignores the gateway's request for an uncompressed body and
+ * answers in shapes an envelope must not touch: gzip, 204, plus a plain body
+ * carrying validators (etag, content-md5) that describe its original bytes.
+ */
+function startQuirkyUpstream(): Promise<{ url: string; close(): Promise<void> }> {
+  const payload = JSON.stringify({ hello: "world" });
+  const server = http.createServer((req, res) => {
+    const validators = { etag: '"v1"', "content-md5": "Q2hlY2sgSW50ZWdyaXR5IQ==" };
+    if (req.url === "/gzip") {
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip", ...validators });
+      res.end(gzipSync(payload));
+    } else if (req.url === "/empty") {
+      res.writeHead(204, { "content-type": "text/plain", ...validators }).end();
+    } else {
+      res.writeHead(200, { "content-type": "text/plain", ...validators }).end(payload);
+    }
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () =>
+          new Promise((done) => {
+            server.close(() => done());
+            server.closeAllConnections();
+          }),
+      });
+    });
+  });
+}
+
+describe("response envelope safety", () => {
+  let upstream: { url: string; close(): Promise<void> };
+  let gw: RunningGateway;
+
+  before(async () => {
+    upstream = await startQuirkyUpstream();
+    gw = await startGateway(`
+routes:
+  - path: "/q"
+    methods: [GET, HEAD]
+    strip_prefix: true
+    upstream: { url: "${upstream.url}" }
+    response_transform:
+      headers: { add: { X-Served-By: "gatewaykit" } }
+      body: { envelope: { data: "$body" } }
+`);
+  });
+  after(async () => {
+    await gw.close();
+    await upstream.close();
+  });
+
+  it("passes a compressed upstream body through unchanged instead of corrupting it", async () => {
+    const res = await send(`${gw.url}/q/gzip`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-encoding"), "gzip");
+    assert.equal(res.headers.get("x-served-by"), "gatewaykit", "header transforms still apply");
+    assert.deepEqual(res.json(), { hello: "world" }, "decompresses to the original, un-enveloped body");
+  });
+
+  it("does not add a body to a 204", async () => {
+    const res = await send(`${gw.url}/q/empty`);
+    assert.equal(res.status, 204);
+    assert.equal(res.text, "");
+    assert.equal(res.headers.get("content-type"), "text/plain");
+    assert.equal(res.headers.get("x-served-by"), "gatewaykit");
+  });
+
+  it("does not envelope HEAD responses", async () => {
+    const res = await send(`${gw.url}/q/plain`, { method: "HEAD" });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "text/plain");
+    assert.equal(res.headers.get("etag"), '"v1"');
+  });
+
+  it("drops validators of the original bytes when it does envelope", async () => {
+    const res = await send(`${gw.url}/q/plain`);
+    assert.equal(res.headers.get("content-type"), "application/json");
+    assert.equal(res.headers.get("etag"), null);
+    assert.equal(res.headers.get("content-md5"), null);
+    assert.deepEqual(res.json(), { data: { hello: "world" } });
   });
 });
 
