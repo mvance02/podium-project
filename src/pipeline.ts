@@ -3,6 +3,7 @@ import type { RouteConfig } from "./config/types.ts";
 import type { Middleware, RequestContext } from "./context.ts";
 import { createAuth } from "./middleware/auth.ts";
 import { createCircuitBreaker } from "./middleware/circuitBreaker.ts";
+import { createMethodGuard } from "./middleware/methods.ts";
 import { createRateLimiter } from "./middleware/rateLimit.ts";
 import { createBodyReader, MAX_REQUEST_BODY_BYTES } from "./middleware/readBody.ts";
 import { createRequestTransform, createResponseTransform } from "./middleware/transform.ts";
@@ -22,12 +23,13 @@ export interface RoutePipeline {
  * The ONE place where stage order is decided. Each feature factory returns
  * null when the route doesn't configure it, so unconfigured features cost
  * nothing at request time. Order rationale:
- *   1. rate limit   - cheapest rejection; also blunts API-key brute forcing
- *   2. auth         - reject unauthenticated callers before touching upstreams
- *   3. read body    - only callers that passed 1-2 get up to 10 MB buffered
- *   4. circuit breaker - fail fast when the upstream is known-bad; observes the final (post-retry) outcome
- *   5. response transform - wraps only what the upstream returned
- *   6. request transform  - rewrites headers/body right before forwarding
+ *   1. method guard - 405 costs nothing and needs no state
+ *   2. rate limit   - cheapest stateful rejection; also blunts API-key brute forcing
+ *   3. auth         - reject unauthenticated callers before touching upstreams
+ *   4. read body    - only callers that passed 1-3 get up to 10 MB buffered
+ *   5. circuit breaker - fail fast when the upstream is known-bad; observes the final (post-retry) outcome
+ *   6. response transform - wraps only what the upstream returned
+ *   7. request transform  - rewrites headers/body right before forwarding
  *   terminal: proxy = retry( balancer.pick -> forward )
  *
  * Each route gets its own connection pool, so a slow route saturating its
@@ -38,6 +40,7 @@ export function buildRoutePipeline(route: RouteConfig): RoutePipeline {
   const health = createHealthChecker(route.upstream.targets, route.healthCheck, agent);
   const balancer = createBalancer(route.upstream, health);
   const stages: Middleware[] = [
+    createMethodGuard(route.methods, route.path),
     createRateLimiter(route.rateLimit),
     createAuth(route.auth),
     createBodyReader(MAX_REQUEST_BODY_BYTES),
@@ -55,7 +58,7 @@ export function buildRoutePipeline(route: RouteConfig): RoutePipeline {
 }
 
 /** Koa-style composition: each middleware receives a `next` that runs the rest of the chain. */
-export function compose(stages: readonly Middleware[], terminal: Handler): Handler {
+function compose(stages: readonly Middleware[], terminal: Handler): Handler {
   return (ctx) => {
     const dispatch = (i: number): Promise<void> => {
       const stage = stages[i];

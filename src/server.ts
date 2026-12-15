@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { GatewayConfig, RouteConfig } from "./config/types.ts";
 import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "./context.ts";
 import { buildRoutePipeline, type RoutePipeline } from "./pipeline.ts";
@@ -27,7 +27,7 @@ export interface Gateway {
   close(): Promise<void>;
 }
 
-/** What one request produced; `ctx` is null when the gateway answered before routing (404, 405, /health). */
+/** What one request produced; `ctx` is null when the gateway answered before routing (400, 404, /health). */
 interface Handled {
   readonly response: GatewayResponse;
   readonly ctx: RequestContext | null;
@@ -116,11 +116,6 @@ async function handleRequest(
   const route = matchRoute(config.routes, pathname);
   const pipeline = route ? pipelines.get(route) : undefined;
   if (!route || !pipeline) return { response: gatewayError(404, "not_found", `no route matches ${pathname}`), ctx: null };
-  if (!route.methods.includes(method)) {
-    const response = gatewayError(405, "method_not_allowed", `${method} is not allowed on ${route.path}`);
-    response.headers["allow"] = route.methods.join(", ");
-    return { response, ctx: null };
-  }
 
   const forwardedPath = route.stripPrefix ? stripPrefix(pathname, route.path) : pathname;
   const ctx: RequestContext = {
@@ -132,7 +127,7 @@ async function handleRequest(
     clientSignal,
     method,
     upstreamPath: `${forwardedPath}${url.search}`,
-    requestHeaders: { ...req.headers } as HeaderMap,
+    requestHeaders: toHeaderMap(req.headers),
     requestBody: Buffer.alloc(0),
     upstreamAttempts: 0,
     upstreamTarget: null,
@@ -186,11 +181,7 @@ function parseRequestUrl(target: string): URL | null {
 }
 
 function healthResponse(method: string, startedAt: number): GatewayResponse {
-  if (method !== "GET") {
-    const response = gatewayError(405, "method_not_allowed", "/health only supports GET");
-    response.headers["allow"] = "GET";
-    return response;
-  }
+  if (method !== "GET") return gatewayError(405, "method_not_allowed", "/health only supports GET", { allow: "GET" });
   return {
     status: 200,
     headers: { "content-type": "application/json" },
@@ -218,6 +209,15 @@ function writeResponse(res: ServerResponse, response: GatewayResponse, method: s
 
 function withoutContentLength(headers: HeaderMap): HeaderMap {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"));
+}
+
+/** Node types header values as possibly undefined; the pipeline only ever sees present ones. */
+function toHeaderMap(headers: IncomingHttpHeaders): HeaderMap {
+  const map: HeaderMap = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined) map[name] = value;
+  }
+  return map;
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {

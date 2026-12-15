@@ -22,6 +22,11 @@ export interface MockUpstream {
   close(): Promise<void>;
 }
 
+/**
+ * Starts a mock upstream on `port` (0 = ephemeral, so parallel test suites
+ * never collide). `name` is echoed in every reply, which is how tests see
+ * which load-balanced target served a request.
+ */
 export function startMockUpstream(name: string, port = 0): Promise<MockUpstream> {
   let hits = 0;
   let healthChecks = 0;

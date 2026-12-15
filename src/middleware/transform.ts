@@ -2,7 +2,7 @@ import type { HeaderMap, Middleware } from "../context.ts";
 import type { HeaderTransform, RequestTransformConfig, ResponseTransformConfig } from "../config/types.ts";
 
 /** Dynamic tokens available to a transform, e.g. { "$request_time": "2026-...Z" }. */
-export type DynamicValues = Readonly<Record<string, unknown>>;
+type DynamicValues = Readonly<Record<string, unknown>>;
 
 type JsonObject = Record<string, unknown>;
 

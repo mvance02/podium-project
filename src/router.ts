@@ -16,12 +16,16 @@ export function matchRoute(routes: readonly RouteConfig[], pathname: string): Ro
   return best;
 }
 
-export function isUnderPrefix(pathname: string, prefix: string): boolean {
+/** Segment-boundary prefix test; "/" is the catch-all route. */
+function isUnderPrefix(pathname: string, prefix: string): boolean {
   if (prefix === "/") return true;
   return pathname === prefix || pathname.startsWith(`${prefix}/`);
 }
 
-/** "/api/products/123" with prefix "/api/products" -> "/123"; the bare prefix -> "/". */
+/**
+ * "/api/products/123" with prefix "/api/products" -> "/123". The bare prefix
+ * becomes "/" rather than "" so the upstream always receives a valid path.
+ */
 export function stripPrefix(pathname: string, prefix: string): string {
   if (prefix === "/") return pathname;
   const rest = pathname.slice(prefix.length);

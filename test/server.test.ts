@@ -97,6 +97,24 @@ routes:
     }
   });
 
+  it("answers a disallowed method with 405 before rate limiting counts it", async () => {
+    const gw = await startGateway(`
+routes:
+  - path: "/limited"
+    methods: ["GET"]
+    upstream: { url: "${upstream.url}" }
+    rate_limit: { requests: 1, window: "1m" }
+`);
+    try {
+      const rejected = await send(`${gw.url}/limited/x`, { method: "DELETE" });
+      assert.equal(rejected.status, 405);
+      assert.equal(rejected.headers.get("allow"), "GET");
+      assert.equal((await send(`${gw.url}/limited/x`)).status, 200);
+    } finally {
+      await gw.close();
+    }
+  });
+
   it("logs one traceable line per request without the query string", async () => {
     const entries: Record<string, unknown>[] = [];
     const gateway = createGateway(parseConfig(routes()).config, { log: (entry) => entries.push(entry) });
