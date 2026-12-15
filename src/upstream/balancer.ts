@@ -39,9 +39,9 @@ function createRoundRobin(): Picker {
   let cursor = 0;
   return (eligible) => {
     if (eligible.length === 0) return null;
-    const target = eligible[cursor % eligible.length]!;
-    cursor = (cursor + 1) % eligible.length;
-    return target;
+    const index = cursor % eligible.length;
+    cursor = (index + 1) % eligible.length;
+    return eligible[index] ?? null;
   };
 }
 
@@ -56,15 +56,16 @@ function createRoundRobin(): Picker {
 function createWeightedRoundRobin(): Picker {
   const currentWeight = new Map<UpstreamTarget, number>();
   return (eligible) => {
-    let best: UpstreamTarget | null = null;
+    let best: { target: UpstreamTarget; weight: number } | null = null;
     let total = 0;
     for (const target of eligible) {
       const weight = (currentWeight.get(target) ?? 0) + target.weight;
       currentWeight.set(target, weight);
       total += target.weight;
-      if (best === null || weight > currentWeight.get(best)!) best = target;
+      if (best === null || weight > best.weight) best = { target, weight };
     }
-    if (best !== null) currentWeight.set(best, currentWeight.get(best)! - total);
-    return best;
+    if (best === null) return null;
+    currentWeight.set(best.target, best.weight - total);
+    return best.target;
   };
 }
