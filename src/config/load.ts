@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
+import { canonicalizePath } from "../router.ts";
 import { parseDuration } from "./duration.ts";
 import type {
   AuthConfig,
@@ -123,6 +124,9 @@ function readRoute(
 
   const routePath = readString(raw, "path", `${path}.path`, issues);
   if (routePath !== null && !routePath.startsWith("/")) issues.errors.push(`${path}.path: must start with "/"`);
+  if (routePath !== null && normalizeRoutePath(routePath) === "/health") {
+    issues.warnings.push(`${path}.path: "/health" is reserved for the gateway's own health endpoint and will never be proxied`);
+  }
   const methods = readMethods(raw, `${path}.methods`, issues);
   const stripPrefix = readBool(raw, "strip_prefix", `${path}.strip_prefix`, issues, false);
 
@@ -206,7 +210,7 @@ function readRetry(raw: Raw, path: string, issues: Issues): RetryConfig | null {
   warnUnknownKeys(raw, ["attempts", "backoff", "initial_delay", "on"], path, issues);
   const attempts = readInt(raw, "attempts", `${path}.attempts`, issues, { min: 1, max: 10 });
   const backoff = readEnum(raw, "backoff", `${path}.backoff`, ["fixed", "exponential"] as const, issues, "fixed");
-  const initialDelayMs = readDuration(raw, "initial_delay", `${path}.initial_delay`, issues, "0ms");
+  const initialDelayMs = readDuration(raw, "initial_delay", `${path}.initial_delay`, issues, "0ms", 0);
   const on = readStatusList(raw, "on", `${path}.on`, issues);
   if (attempts === null || backoff === null || initialDelayMs === null || on === null) return null;
   return { attempts, backoff, initialDelayMs, on };
@@ -251,6 +255,7 @@ function readRequestTransform(raw: Raw, path: string, issues: Issues): RequestTr
   if (body) warnUnknownKeys(body, ["mapping"], `${path}.body`, issues);
   const mappingRaw = body ? optionalObject(body, "mapping", `${path}.body.mapping`, issues) : null;
   const bodyMapping = mappingRaw ? readStringMap(mappingRaw, `${path}.body.mapping`, issues) : null;
+  if (bodyMapping) rejectUnsafeMappingPaths(bodyMapping, `${path}.body.mapping`, issues);
   if (headers === null) return null;
   return { headers, bodyMapping };
 }
@@ -273,7 +278,33 @@ function readHeaderTransform(parent: Raw, path: string, issues: Issues): HeaderT
   const add = addRaw ? readStringMap(addRaw, `${path}.add`, issues) : {};
   const remove = raw["remove"] === undefined ? [] : readStringList(raw, "remove", `${path}.remove`, issues);
   if (add === null || remove === null) return null;
+  const badNames = [...Object.keys(add), ...remove].filter((name) => !HEADER_NAME.test(name));
+  const badValues = Object.entries(add).filter(([, value]) => !HEADER_VALUE.test(value)).map(([name]) => name);
+  if (badNames.length > 0) issues.errors.push(`${path}: invalid header name(s): ${badNames.join(", ")}`);
+  if (badValues.length > 0) {
+    issues.errors.push(`${path}.add: header value(s) for ${badValues.join(", ")} contain characters HTTP headers cannot carry`);
+  }
+  if (badNames.length > 0 || badValues.length > 0) return null;
   return { add, remove: remove.map((h) => h.toLowerCase()) };
+}
+
+/**
+ * RFC 9110 token / field-value rules. Node throws when writing a header that
+ * breaks them, so an invalid name or value (e.g. an em dash) is rejected at
+ * load time instead of failing on every request.
+ */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE = /^[\t\x20-\x7e]*$/;
+
+/** Dot-path segments that would let a body mapping write onto Object.prototype. */
+const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
+function rejectUnsafeMappingPaths(mapping: Readonly<Record<string, string>>, path: string, issues: Issues): void {
+  for (const dest of Object.keys(mapping)) {
+    if (dest.split(".").some((segment) => FORBIDDEN_PATH_SEGMENTS.has(segment))) {
+      issues.errors.push(`${path}: destination "${dest}" contains a forbidden segment (__proto__, constructor, prototype)`);
+    }
+  }
 }
 
 // ---------- small typed readers: each returns null and records an error on bad input ----------
@@ -313,7 +344,14 @@ function readInt(
   return value;
 }
 
-function readDuration(raw: Raw, key: string, path: string, issues: Issues, fallback?: string): number | null {
+/**
+ * Node timers silently clamp delays above 2^31-1 ms to 1 ms, and a zero window
+ * or timeout disables the feature it configures, so durations are bounded here.
+ * Only `retry.initial_delay` may be zero (retry immediately).
+ */
+const MAX_DURATION_MS = 2_147_483_647;
+
+function readDuration(raw: Raw, key: string, path: string, issues: Issues, fallback?: string, minMs = 1): number | null {
   const value = raw[key] ?? fallback;
   if (value === undefined) {
     issues.errors.push(`${path}: is required`);
@@ -322,6 +360,11 @@ function readDuration(raw: Raw, key: string, path: string, issues: Issues, fallb
   const ms = typeof value === "string" ? parseDuration(value) : null;
   if (ms === null) {
     issues.errors.push(`${path}: invalid duration ${JSON.stringify(value)} (use e.g. "500ms", "30s", "5m")`);
+    return null;
+  }
+  if (ms < minMs || ms > MAX_DURATION_MS) {
+    issues.errors.push(`${path}: duration ${JSON.stringify(value)} must be between ${minMs}ms and ~24.8 days`);
+    return null;
   }
   return ms;
 }
@@ -345,6 +388,11 @@ function readUrl(raw: Raw, key: string, path: string, issues: Issues): URL | nul
   if (value === null) return null;
   try {
     const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) {
+      // The forwarder joins only origin + path, so these would be silently dropped.
+      issues.errors.push(`${path}: credentials, query strings and fragments are not supported in upstream URLs`);
+      return null;
+    }
     if (url.protocol === "http:" || url.protocol === "https:") return url;
   } catch {
     // fall through to the error below
@@ -424,9 +472,15 @@ function rejectDuplicatePaths(routes: readonly (RouteConfig | null)[], issues: I
   }
 }
 
-/** "/api/users/" and "/api/users" are the same route; keep "/" as-is. */
+/**
+ * Puts a route path in the same canonical form as incoming request paths
+ * (see canonicalizePath in router.ts): percent-encoded like the WHATWG URL
+ * parser does, duplicate slashes collapsed, no trailing slash ("/" stays "/").
+ * Without this, a route like "/api/café" could never match a request.
+ */
 function normalizeRoutePath(path: string): string {
-  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const canonical = canonicalizePath(new URL(path, "http://gateway.local").pathname);
+  return canonical.length > 1 ? canonical.replace(/\/+$/, "") : canonical;
 }
 
 function isObject(value: unknown): value is Raw {
