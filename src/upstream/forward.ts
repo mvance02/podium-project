@@ -1,6 +1,7 @@
 import type { Agent, IncomingHttpHeaders } from "node:http";
 import type { UpstreamTarget } from "../config/types.ts";
 import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "../context.ts";
+import type { GatewayOwnedRequestHeader } from "../protocol.ts";
 import { requestOnce } from "./http.ts";
 
 /** Upstream responses larger than this are refused (502) instead of exhausting memory. */
@@ -57,19 +58,26 @@ export function joinUrl(base: URL, pathAndQuery: string): URL {
   return new URL(`${base.origin}${basePath}${pathAndQuery}`);
 }
 
+/**
+ * Client headers (after transforms) minus hop-by-hop ones, then the headers the
+ * gateway owns. Typing `owned` by GATEWAY_OWNED_REQUEST_HEADERS makes the
+ * compiler reject any drift between this function and the config warning.
+ */
 function buildUpstreamHeaders(ctx: RequestContext, url: URL): HeaderMap {
   const headers: HeaderMap = {};
   for (const [name, value] of Object.entries(ctx.requestHeaders)) {
     if (!HOP_BY_HOP.has(name)) headers[name] = value;
   }
   const priorForwardedFor = ctx.req.headers["x-forwarded-for"];
-  headers["host"] = url.host;
-  headers["x-forwarded-for"] = priorForwardedFor ? `${priorForwardedFor}, ${ctx.clientIp}` : ctx.clientIp;
-  headers["x-forwarded-host"] = ctx.req.headers.host ?? "";
-  headers["x-forwarded-proto"] = "http";
-  headers["x-request-id"] = ctx.requestId;
-  headers["content-length"] = String(ctx.requestBody.length);
-  return headers;
+  const owned: Record<GatewayOwnedRequestHeader, string> = {
+    "host": url.host,
+    "x-forwarded-for": priorForwardedFor ? `${priorForwardedFor}, ${ctx.clientIp}` : ctx.clientIp,
+    "x-forwarded-host": ctx.req.headers.host ?? "",
+    "x-forwarded-proto": "http",
+    "x-request-id": ctx.requestId,
+    "content-length": String(ctx.requestBody.length),
+  };
+  return { ...headers, ...owned };
 }
 
 /**

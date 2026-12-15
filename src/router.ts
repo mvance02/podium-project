@@ -31,33 +31,3 @@ export function stripPrefix(pathname: string, prefix: string): string {
   const rest = pathname.slice(prefix.length);
   return rest.length === 0 ? "/" : rest;
 }
-
-const UNRESERVED_ESCAPE = /%([0-9A-Fa-f]{2})/g;
-const UNRESERVED_CHAR = /^[A-Za-z0-9\-._~]$/;
-
-/**
- * Canonical form used both for matching and for the path forwarded upstream, so
- * the gateway and the upstream always agree on which resource is addressed.
- * Collapses "//" and decodes percent-escapes of unreserved characters
- * ("/api/%69nternal" -> "/api/internal"). Without this, those variants would
- * skip a protected route and fall through to a broader unauthenticated one,
- * while many upstream frameworks still treat them as the protected path.
- * Dot segments are already resolved by the WHATWG URL parser.
- */
-export function canonicalizePath(pathname: string): string {
-  return pathname
-    .replace(/\/{2,}/g, "/")
-    .replace(UNRESERVED_ESCAPE, (escape, hex: string) => {
-      const char = String.fromCharCode(Number.parseInt(hex, 16));
-      return UNRESERVED_CHAR.test(char) ? char : escape.toUpperCase();
-    });
-}
-
-/**
- * Encoded "/" or "\" can be decoded into path separators by an upstream after
- * the gateway has already made its routing decision ("/api/x/..%2Finternal"),
- * so such paths are refused outright.
- */
-export function hasAmbiguousEncoding(pathname: string): boolean {
-  return /%2f|%5c/i.test(pathname);
-}

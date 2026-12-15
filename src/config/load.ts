@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
-import { canonicalizePath } from "../router.ts";
+import { canonicalizePath, GATEWAY_ORIGIN, GATEWAY_OWNED_REQUEST_HEADERS } from "../protocol.ts";
 import {
   childPath,
   digitsToNumber,
@@ -293,14 +293,7 @@ function readRequestTransform(raw: Raw, path: string, issues: Issues): RequestTr
   return { headers, bodyMapping };
 }
 
-/**
- * Headers the forwarder overwrites on every upstream request, after request
- * transforms have run (see buildUpstreamHeaders in upstream/forward.ts; keep
- * this list in sync with it).
- */
-const GATEWAY_OWNED_REQUEST_HEADERS = new Set([
-  "host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-request-id", "content-length",
-]);
+const GATEWAY_OWNED = new Set<string>(GATEWAY_OWNED_REQUEST_HEADERS);
 const GATEWAY_OWNED_NOTE = "set by the gateway on every upstream request; this entry has no effect";
 
 /**
@@ -310,10 +303,10 @@ const GATEWAY_OWNED_NOTE = "set by the gateway on every upstream request; this e
  */
 function warnGatewayOwnedHeaders(headers: HeaderTransform, path: string, issues: Issues): void {
   for (const name of Object.keys(headers.add)) {
-    if (GATEWAY_OWNED_REQUEST_HEADERS.has(name.toLowerCase())) issues.warnings.push(`${path}.add.${name}: ${GATEWAY_OWNED_NOTE}`);
+    if (GATEWAY_OWNED.has(name.toLowerCase())) issues.warnings.push(`${path}.add.${name}: ${GATEWAY_OWNED_NOTE}`);
   }
   headers.remove.forEach((name, i) => {
-    if (GATEWAY_OWNED_REQUEST_HEADERS.has(name)) issues.warnings.push(`${path}.remove[${i}]: ${name} is ${GATEWAY_OWNED_NOTE}`);
+    if (GATEWAY_OWNED.has(name)) issues.warnings.push(`${path}.remove[${i}]: ${name} is ${GATEWAY_OWNED_NOTE}`);
   });
 }
 
@@ -397,11 +390,11 @@ function rejectDuplicatePaths(routes: readonly (RouteConfig | null)[], issues: I
 
 /**
  * Puts a route path in the same canonical form as incoming request paths
- * (see canonicalizePath in router.ts): percent-encoded like the WHATWG URL
+ * (see canonicalizePath in protocol.ts): percent-encoded like the WHATWG URL
  * parser does, duplicate slashes collapsed, no trailing slash ("/" stays "/").
  * Without this, a route like "/api/café" could never match a request.
  */
 function normalizeRoutePath(path: string): string {
-  const canonical = canonicalizePath(new URL(path, "http://gateway.local").pathname);
+  const canonical = canonicalizePath(new URL(path, GATEWAY_ORIGIN).pathname);
   return canonical.length > 1 ? canonical.replace(/\/+$/, "") : canonical;
 }

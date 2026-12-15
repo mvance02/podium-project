@@ -3,7 +3,8 @@ import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerRespon
 import type { GatewayConfig, RouteConfig } from "./config/types.ts";
 import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "./context.ts";
 import { buildRoutePipeline, type RoutePipeline } from "./pipeline.ts";
-import { canonicalizePath, hasAmbiguousEncoding, matchRoute, stripPrefix } from "./router.ts";
+import { canonicalizePath, GATEWAY_ORIGIN, hasAmbiguousEncoding } from "./protocol.ts";
+import { matchRoute, stripPrefix } from "./router.ts";
 
 /** Slow-client (slowloris) limits: a client can't hold a connection open by trickling its request. */
 const HEADERS_TIMEOUT_MS = 10_000;
@@ -174,7 +175,7 @@ function accessLogEntry(
  */
 function parseRequestUrl(target: string): URL | null {
   try {
-    return target.startsWith("/") ? new URL(`http://gateway.local${target}`) : new URL(target, "http://gateway.local");
+    return target.startsWith("/") ? new URL(`${GATEWAY_ORIGIN}${target}`) : new URL(target, GATEWAY_ORIGIN);
   } catch {
     return null;
   }
