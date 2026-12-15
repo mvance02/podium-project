@@ -3,7 +3,7 @@ import { after, before, describe, it } from "node:test";
 import { send, sleep, startGateway, startMockUpstream, type MockUpstream, type RunningGateway, type TestResponse } from "./helpers.ts";
 
 /** Each test uses its own route because breaker state is per route. */
-const ROUTES = ["/trip", "/recover", "/reopen", "/window", "/probe"];
+const ROUTES = ["/trip", "/recover", "/reopen", "/window", "/probe", "/aborted"];
 
 describe("circuit breaker", () => {
   let upstream: MockUpstream;
@@ -86,5 +86,19 @@ routes:${routes}
     assert.equal(concurrent.json()["retry_after"], 1);
     assert.equal((await probe).status, 200);
     assert.equal((await send(`${gw.url}/probe/ok`)).status, 200);
+  });
+
+  it("stays open when the client abandons the half-open probe", async () => {
+    await trip("/aborted");
+    await sleep(350);
+    const controller = new AbortController();
+    const probe = fetch(`${gw.url}/aborted/slow/500`, { signal: controller.signal }).catch(() => null);
+    await sleep(50);
+    controller.abort();
+    await probe;
+    await sleep(50); // let the gateway observe the disconnect and settle the probe as 499
+    const hitsBefore = upstream.hits();
+    assertOpen(await send(`${gw.url}/aborted/ok`));
+    assert.equal(upstream.hits(), hitsBefore);
   });
 });

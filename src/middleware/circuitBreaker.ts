@@ -13,7 +13,11 @@ type BreakerState = "closed" | "open" | "half_open";
  *   open      -> requests are rejected without touching the upstream until
  *                `cooldownMs` has passed.
  *   half_open -> exactly one probe request is let through; success closes the
- *                breaker, failure re-opens it with a fresh cooldown.
+ *                breaker, failure re-opens it with a fresh cooldown. A probe
+ *                the client abandoned (499) proves nothing about recovery, so
+ *                it also re-opens with a fresh cooldown rather than closing:
+ *                clients often give up because the upstream is still slow,
+ *                and staying open is the side that protects the upstream.
  *
  * The breaker sits outside retry in the pipeline, so it judges the final
  * post-retry outcome: one client request counts as at most one failure.
@@ -48,7 +52,7 @@ export function createCircuitBreaker(config: CircuitBreakerConfig | null): Middl
       } finally {
         probeInFlight = false;
       }
-      if (isFailure(ctx)) {
+      if (isFailure(ctx) || isClientAbort(ctx)) {
         open();
       } else {
         state = "closed";
@@ -71,6 +75,11 @@ export function createCircuitBreaker(config: CircuitBreakerConfig | null): Middl
 /** 5xx covers both upstream errors and gateway-generated 502/503/504 (unreachable, no healthy target, timeout). */
 function isFailure(ctx: RequestContext): boolean {
   return ctx.response !== null && ctx.response.status >= 500;
+}
+
+/** 499: the client left before the upstream answered, so the outcome says nothing about upstream health. */
+function isClientAbort(ctx: RequestContext): boolean {
+  return ctx.response !== null && ctx.response.status === 499;
 }
 
 /**
