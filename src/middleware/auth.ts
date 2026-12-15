@@ -1,7 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { AuthConfig } from "../config/types.ts";
-import type { Middleware } from "../context.ts";
-import { sendError } from "../context.ts";
+import { gatewayError, type Middleware } from "../context.ts";
 
 /**
  * Builds the per-route API-key stage, or null when the route has no auth.
@@ -16,7 +15,7 @@ export function createAuth(config: AuthConfig | null): Middleware | null {
     const presented = ctx.requestHeaders[config.header];
     // A repeated header arrives as an array; treat it as invalid rather than guess which value counts.
     if (typeof presented !== "string" || !matchesAnyDigest(sha256(presented), keyDigests)) {
-      sendError(ctx, 401, "unauthorized", `missing or invalid API key in ${config.header} header`);
+      ctx.response = gatewayError(401, "unauthorized", `missing or invalid API key in ${config.header} header`);
       return;
     }
     delete ctx.requestHeaders[config.header];

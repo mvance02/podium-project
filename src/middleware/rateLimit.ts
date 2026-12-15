@@ -31,12 +31,12 @@ export function createRateLimiter(config: RateLimitConfig | null): Middleware | 
     const decision = limiter(key, Date.now());
     if (!decision.allowed) {
       const retryAfterSeconds = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-      // Built directly (rather than via sendError) so headers can be attached, as server.ts does for 405 + Allow.
-      const response = gatewayError(429, "rate_limited", `rate limit of ${config.requests} requests per ${config.windowMs}ms exceeded; retry in ${retryAfterSeconds}s`);
-      response.headers["retry-after"] = String(retryAfterSeconds);
-      response.headers["x-ratelimit-limit"] = limit;
-      response.headers["x-ratelimit-remaining"] = "0";
-      ctx.response = response;
+      ctx.response = gatewayError(
+        429,
+        "rate_limited",
+        `rate limit of ${config.requests} requests per ${config.windowMs}ms exceeded; retry in ${retryAfterSeconds}s`,
+        { "retry-after": String(retryAfterSeconds), "x-ratelimit-limit": limit, "x-ratelimit-remaining": "0" },
+      );
       return;
     }
     await next();
