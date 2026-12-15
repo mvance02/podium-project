@@ -1,0 +1,162 @@
+import { randomUUID } from "node:crypto";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { GatewayConfig, RouteConfig } from "./config/types.ts";
+import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "./context.ts";
+import { buildRoutePipeline, type RoutePipeline } from "./pipeline.ts";
+import { matchRoute, stripPrefix } from "./router.ts";
+
+/** Client request bodies are buffered (needed for retries and body transforms), so they are capped. */
+export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
+
+export type Logger = (entry: Record<string, unknown>) => void;
+
+export interface GatewayOptions {
+  readonly log?: Logger;
+}
+
+export interface Gateway {
+  readonly server: http.Server;
+  /** Stops accepting connections, stops background timers, and resolves once in-flight requests finish. */
+  close(): Promise<void>;
+}
+
+const jsonLogger: Logger = (entry) => process.stdout.write(`${JSON.stringify(entry)}\n`);
+
+class BodyTooLargeError extends Error {}
+
+/**
+ * Builds the gateway HTTP server from a validated config. Each route's pipeline
+ * (and its state: rate-limit buckets, breaker, balancer cursor) is built once
+ * here, not per request.
+ */
+export function createGateway(config: GatewayConfig, options: GatewayOptions = {}): Gateway {
+  const log = options.log ?? jsonLogger;
+  const startedAt = Date.now();
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
+  const pipelines = new Map<RouteConfig, RoutePipeline>(
+    config.routes.map((route) => [route, buildRoutePipeline(route, agent)]),
+  );
+
+  const server = http.createServer((req, res) => {
+    const started = performance.now();
+    handleRequest(req, config, pipelines, startedAt)
+      .catch((err: unknown) => {
+        log({ level: "error", msg: "unhandled gateway error", error: String(err), path: req.url });
+        return gatewayError(500, "internal_error", "the gateway encountered an unexpected error");
+      })
+      .then((response) => {
+        writeResponse(res, response);
+        log({
+          level: "info",
+          method: req.method,
+          path: req.url,
+          status: response.status,
+          duration_ms: Math.round(performance.now() - started),
+          client_ip: req.socket.remoteAddress,
+        });
+      });
+  });
+
+  return {
+    server,
+    close: () =>
+      new Promise((resolve) => {
+        for (const pipeline of pipelines.values()) pipeline.close();
+        server.close(() => resolve());
+        server.closeIdleConnections();
+        agent.destroy();
+      }),
+  };
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  config: GatewayConfig,
+  pipelines: Map<RouteConfig, RoutePipeline>,
+  startedAt: number,
+): Promise<GatewayResponse> {
+  // WHATWG URL parsing also resolves "." / ".." segments, so "/api/public/../internal"
+  // is matched as "/api/internal" and cannot bypass that route's auth.
+  const url = new URL(req.url ?? "/", "http://gateway.local");
+  const method = (req.method ?? "GET").toUpperCase();
+
+  if (url.pathname === "/health") return healthResponse(method, startedAt);
+
+  const route = matchRoute(config.routes, url.pathname);
+  const pipeline = route ? pipelines.get(route) : undefined;
+  if (!route || !pipeline) return gatewayError(404, "not_found", `no route matches ${url.pathname}`);
+  if (!route.methods.includes(method)) {
+    const response = gatewayError(405, "method_not_allowed", `${method} is not allowed on ${route.path}`);
+    response.headers["allow"] = route.methods.join(", ");
+    return response;
+  }
+
+  let body: Buffer;
+  try {
+    body = await readBody(req, MAX_REQUEST_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return gatewayError(413, "payload_too_large", `request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes`);
+    }
+    throw err;
+  }
+
+  const forwardedPath = route.stripPrefix ? stripPrefix(url.pathname, route.path) : url.pathname;
+  const ctx: RequestContext = {
+    requestId: headerValue(req.headers["x-request-id"]) ?? randomUUID(),
+    req,
+    route,
+    clientIp: req.socket.remoteAddress ?? "unknown",
+    requestTime: new Date(),
+    method,
+    upstreamPath: `${forwardedPath}${url.search}`,
+    requestHeaders: { ...req.headers } as HeaderMap,
+    requestBody: body,
+    response: null,
+  };
+  await pipeline.handle(ctx);
+  return ctx.response ?? gatewayError(500, "internal_error", "pipeline produced no response");
+}
+
+function healthResponse(method: string, startedAt: number): GatewayResponse {
+  if (method !== "GET") {
+    const response = gatewayError(405, "method_not_allowed", "/health only supports GET");
+    response.headers["allow"] = "GET";
+    return response;
+  }
+  return {
+    status: 200,
+    headers: { "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify({ status: "healthy", uptime_seconds: Math.floor((Date.now() - startedAt) / 1000) })),
+    source: "gateway",
+  };
+}
+
+function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.removeAllListeners("data");
+        req.resume();
+        reject(new BodyTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function writeResponse(res: ServerResponse, response: GatewayResponse): void {
+  if (res.headersSent) return;
+  res.writeHead(response.status, { ...response.headers, "content-length": response.body.length });
+  res.end(response.body);
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
