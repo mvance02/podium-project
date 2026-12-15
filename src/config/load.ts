@@ -82,7 +82,8 @@ function readRoot(raw: unknown, issues: Issues): GatewayConfig | null {
   const gateway = optionalObject(raw, "gateway", "gateway", issues) ?? {};
   warnUnknownKeys(gateway, ["port", "global_timeout", "global_rate_limit"], "gateway", issues);
 
-  const port = readInt(gateway, "port", "gateway.port", issues, { min: 1, max: 65535, fallback: DEFAULT_PORT });
+  const portRaw = { port: digitsToNumber(gateway["port"]) };
+  const port = readInt(portRaw, "port", "gateway.port", issues, { min: 1, max: 65535, fallback: DEFAULT_PORT });
   const globalTimeoutMs = readDuration(gateway, "global_timeout", "gateway.global_timeout", issues, DEFAULT_TIMEOUT);
   const globalRateLimitRaw = optionalObject(gateway, "global_rate_limit", "gateway.global_rate_limit", issues);
   const globalRateLimit = globalRateLimitRaw
@@ -191,6 +192,11 @@ function readUpstream(raw: Raw, path: string, globalTimeoutMs: number | null, is
     });
   }
   const balance = readEnum(raw, "balance", `${path}.balance`, ["round_robin", "weighted_round_robin"] as const, issues, "round_robin");
+  const hasWeights = Array.isArray(raw["targets"]) && raw["targets"].some((t) => isObject(t) && t["weight"] !== undefined);
+  if (hasWeights && balance === "round_robin") {
+    // Valid config, but the operator almost certainly expected the weights to matter.
+    issues.warnings.push(`${path}: weights are ignored unless balance is weighted_round_robin`);
+  }
   const timeoutMs = raw["timeout"] === undefined ? globalTimeoutMs : readDuration(raw, "timeout", `${path}.timeout`, issues);
   if (balance === null || timeoutMs === null || targets.length === 0) return null;
   return { targets, balance, timeoutMs };
@@ -265,7 +271,7 @@ function readResponseTransform(raw: Raw, path: string, issues: Issues): Response
   const headers = readHeaderTransform(raw, `${path}.headers`, issues);
   const body = optionalObject(raw, "body", `${path}.body`, issues);
   if (body) warnUnknownKeys(body, ["envelope"], `${path}.body`, issues);
-  const envelope = body ? body["envelope"] ?? null : null;
+  const envelope = body ? optionalObject(body, "envelope", `${path}.body.envelope`, issues) : null;
   if (headers === null) return null;
   return { headers, envelope };
 }
@@ -401,7 +407,13 @@ function readUrl(raw: Raw, key: string, path: string, issues: Issues): URL | nul
   return null;
 }
 
+/**
+ * Omitted `methods` defaults to every method the gateway accepts (GET, POST,
+ * PUT, PATCH, DELETE, HEAD, OPTIONS): a route that just proxies a service
+ * should not need the full list spelled out to boot.
+ */
 function readMethods(raw: Raw, path: string, issues: Issues): string[] | null {
+  if (raw["methods"] === undefined) return [...HTTP_METHODS];
   const list = readStringList(raw, "methods", path, issues);
   if (list === null) return null;
   const methods = list.map((m) => m.toUpperCase());
@@ -435,6 +447,14 @@ function readStringMap(raw: Raw, path: string, issues: Issues): Record<string, s
     return null;
   }
   return Object.fromEntries(entries) as Record<string, string>;
+}
+
+/**
+ * Env-templated YAML often quotes numbers (`port: "8080"`). Only plain digit
+ * strings are converted, so "80a" or " 8080" still fail with a clear error.
+ */
+function digitsToNumber(value: unknown): unknown {
+  return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
 }
 
 function optionalObject(raw: Raw, key: string, path: string, issues: Issues): Raw | null {

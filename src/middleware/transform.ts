@@ -8,9 +8,6 @@ type JsonObject = Record<string, unknown>;
 
 const LITERAL_PREFIX = "$literal:";
 
-/** Path segments that would let a config write onto Object.prototype. */
-const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
-
 /**
  * Rewrites the request right before it is forwarded: header add/remove, then an
  * optional body mapping. The mapping is a projection - the upstream receives a
@@ -22,8 +19,6 @@ const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 export function createRequestTransform(config: RequestTransformConfig | null): Middleware | null {
   if (config === null) return null;
   const { headers, bodyMapping } = config;
-  // Fail at startup, not per request, if the mapping could pollute prototypes.
-  for (const dest of Object.keys(bodyMapping ?? {})) assertSafePath(dest);
 
   return async (ctx, next) => {
     const values: DynamicValues = {
@@ -57,6 +52,8 @@ export function createResponseTransform(config: ResponseTransformConfig | null):
 
     const response = ctx.response;
     if (response?.source !== "upstream") return;
+    // Decided on the upstream's own headers, before a header transform can hide them.
+    const wrap = envelope !== null && canEnvelope(ctx.method, response.status, response.headers);
     const values: DynamicValues = {
       $request_time: ctx.requestTime.toISOString(),
       $response_time: new Date().toISOString(),
@@ -65,11 +62,34 @@ export function createResponseTransform(config: ResponseTransformConfig | null):
     };
     applyHeaderTransform(response.headers, headers, values);
 
-    if (envelope !== null) {
+    if (wrap) {
       response.body = Buffer.from(JSON.stringify(renderTemplate(envelope, values)));
       response.headers["content-type"] = "application/json";
+      // Both describe the upstream's bytes; kept, they would make clients reject or mis-cache the new body.
+      delete response.headers["etag"];
+      delete response.headers["content-md5"];
     }
   };
+}
+
+/**
+ * Whether an envelope can replace this response's body. Responses that must not
+ * carry a body (HEAD, 1xx, 204, 304) would break HTTP framing if given one. An
+ * encoded body (the upstream ignored our dropped accept-encoding) cannot be
+ * safely re-wrapped: we would have to decompress arbitrary codings, so passing
+ * it through untouched keeps the client working at the cost of the envelope.
+ */
+function canEnvelope(method: string, status: number, headers: HeaderMap): boolean {
+  const bodiless = method === "HEAD" || status < 200 || status === 204 || status === 304;
+  return !bodiless && !isEncoded(headers);
+}
+
+/** True when content-encoding lists any coding other than `identity`. */
+function isEncoded(headers: HeaderMap): boolean {
+  const raw = headers["content-encoding"];
+  if (raw === undefined) return false;
+  const codings = [raw].flat().join(",").split(",").map((c) => c.trim().toLowerCase());
+  return codings.some((coding) => coding !== "" && coding !== "identity");
 }
 
 /**
@@ -99,11 +119,10 @@ export function getPath(source: unknown, path: string): unknown {
 
 /**
  * Writes `value` at a dot-path, creating (or replacing non-object) intermediate
- * objects. Throws on `__proto__` / `constructor` / `prototype` segments, which
- * would otherwise let a mapping modify Object.prototype for the whole process.
+ * objects. Paths come only from config, where load.ts already rejects
+ * `__proto__` / `constructor` / `prototype` segments, so no per-request check.
  */
 export function setPath(target: JsonObject, path: string, value: unknown): void {
-  assertSafePath(path);
   const segments = path.split(".");
   const last = segments.pop() as string;
   let current = target;
@@ -113,11 +132,6 @@ export function setPath(target: JsonObject, path: string, value: unknown): void 
     current = current[segment] as JsonObject;
   }
   current[last] = value;
-}
-
-function assertSafePath(path: string): void {
-  const bad = path.split(".").find((segment) => FORBIDDEN_SEGMENTS.has(segment));
-  if (bad !== undefined) throw new Error(`transform path "${path}" contains forbidden segment "${bad}"`);
 }
 
 /** Removes first, then adds, so a header can be replaced by listing it in both. */
