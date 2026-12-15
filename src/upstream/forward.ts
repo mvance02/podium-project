@@ -24,7 +24,12 @@ const HOP_BY_HOP = new Set([
  */
 export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
   const url = joinUrl(target.url, ctx.upstreamPath);
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  // Not AbortSignal.timeout(): its timer cannot be cleared, so every finished
+  // request would stay in memory until the full timeout elapsed.
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  timer.unref();
+  const timeoutSignal = timeout.signal;
   const signal = AbortSignal.any([timeoutSignal, ctx.clientSignal]);
   const transport = url.protocol === "https:" ? https : http;
   const headers = buildUpstreamHeaders(ctx, url);
@@ -34,6 +39,7 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
     const settle = (response: GatewayResponse): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       resolve(response);
     };
     const fail = (reason: string): void => {
