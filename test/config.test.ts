@@ -51,6 +51,35 @@ routes:
     assert.deepEqual(warnings, ["routes[0].rate_limt: unknown key, ignored"]);
   });
 
+  it("defaults a route without `methods` to every method the gateway accepts", () => {
+    const { config } = parseConfig(`routes:\n  - { path: "/a", upstream: { url: "http://x" } }\n`);
+    assert.deepEqual(config.routes[0]?.methods, ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+  });
+
+  it("warns when target weights are set but the balancer ignores them", () => {
+    const targets = `targets: [{ url: "http://x", weight: 3 }, { url: "http://y" }]`;
+    const warning = "routes[0].upstream: weights are ignored unless balance is weighted_round_robin";
+    for (const balance of ["", ", balance: round_robin"]) {
+      const { warnings } = parseConfig(`routes:\n  - { path: "/a", upstream: { ${targets}${balance} } }\n`);
+      assert.deepEqual(warnings, [warning], balance || "balance omitted");
+    }
+    const weighted = parseConfig(`routes:\n  - { path: "/a", upstream: { ${targets}, balance: weighted_round_robin } }\n`);
+    assert.deepEqual(weighted.warnings, []);
+  });
+
+  it("requires response_transform.body.envelope to be a mapping", () => {
+    const yaml = `routes:\n  - { path: "/a", upstream: { url: "http://x" }, response_transform: { body: { envelope: 5 } } }\n`;
+    assert.throws(() => parseConfig(yaml), /routes\[0\]\.response_transform\.body\.envelope: must be a mapping/);
+  });
+
+  it("accepts a digits-only string port but nothing looser", () => {
+    const route = `routes:\n  - { path: "/a", upstream: { url: "http://x" } }\n`;
+    assert.equal(parseConfig(`gateway: { port: "8081" }\n${route}`).config.port, 8081);
+    for (const port of [`"80a"`, `"8080.5"`, `" 8080"`, `"-1"`]) {
+      assert.throws(() => parseConfig(`gateway: { port: ${port} }\n${route}`), /gateway\.port/, port);
+    }
+  });
+
   it("parses durations and rejects unit-less values", () => {
     assert.equal(parseDuration("500ms"), 500);
     assert.equal(parseDuration("1.5s"), 1500);

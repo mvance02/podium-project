@@ -55,8 +55,8 @@ export interface RequestTransformConfig {
 
 export interface ResponseTransformConfig {
   readonly headers: HeaderTransform;
-  /** Template object; string leaves may be dynamic values ($body, $response_time, $route_path). */
-  readonly envelope: unknown;
+  /** Template mapping; string leaves may be dynamic values ($body, $response_time, $route_path). */
+  readonly envelope: Readonly<Record<string, unknown>> | null;
 }
 
 export interface AuthConfig {
