@@ -38,7 +38,7 @@ Mock upstream behavior is selected by path segments, so it works behind any pref
 
 ## Run the tests
 ```bash
-npm test            # 86 tests, mostly real HTTP against in-process mock upstreams, plus unit tests for config and helpers
+npm test            # 88 tests, mostly real HTTP against in-process mock upstreams, plus unit tests for config and helpers
 npm run typecheck   # strict TypeScript check (tsc --noEmit)
 ```
 Tests are self-contained: each suite starts its own mock upstreams and a gateway on ephemeral ports from its own inline config, so nothing needs to be running beforehand.
@@ -67,13 +67,14 @@ Tests are self-contained: each suite starts its own mock upstreams and a gateway
 ```
 src/
   main.ts               entry point: load config, start server, graceful shutdown
-  server.ts             HTTP server: /health, routing, 404/405, access log, graceful drain
+  server.ts             HTTP server: /health, routing, 404, access log, graceful drain
   router.ts             longest-prefix route matching, strip_prefix
+  protocol.ts           HTTP rules shared by config and request path (path canonicalization, gateway-owned headers)
   pipeline.ts           composes each route's middleware chain (the only place stage order lives)
-  context.ts            RequestContext, Middleware type, JSON error helpers
-  config/               YAML loading, validation, normalization, durations
-  middleware/           rateLimit, auth, readBody, circuitBreaker, transform
-  upstream/             forward (HTTP client), proxy, retry, balancer, healthCheck
+  context.ts            RequestContext, Middleware type, gatewayError
+  config/               load.ts (schema + feature readers), readers.ts (generic typed readers), types.ts, duration.ts
+  middleware/           methods, rateLimit, auth, readBody, circuitBreaker, transform
+  upstream/             proxy, retry, balancer, forward, healthCheck, http (one settle-once request helper)
 mock/upstream.ts        controllable mock upstream (tests + local demo)
 test/                   integration tests per feature
 ```
