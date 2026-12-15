@@ -132,6 +132,8 @@ async function handleRequest(
     upstreamPath: `${forwardedPath}${url.search}`,
     requestHeaders: { ...req.headers } as HeaderMap,
     requestBody: body,
+    upstreamAttempts: 0,
+    upstreamTarget: null,
     response: null,
   };
   await pipeline.handle(ctx);

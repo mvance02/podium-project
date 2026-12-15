@@ -7,14 +7,16 @@ export type HeaderMap = Record<string, string | string[]>;
 /**
  * A response flowing back through the pipeline. `source` distinguishes real
  * upstream replies from errors the gateway generated itself (429, 502, 504...),
- * so features like response transforms and the circuit breaker can treat them
- * differently.
+ * so the response transform leaves gateway errors unwrapped and the access log
+ * can say which side failed.
  */
 export interface GatewayResponse {
   status: number;
   headers: HeaderMap;
   body: Buffer;
   readonly source: "upstream" | "gateway";
+  /** Why the gateway produced this response (e.g. "ECONNREFUSED"); logged, never sent beyond the body. */
+  readonly reason?: string;
 }
 
 /** Per-request state shared by every middleware in a route's pipeline. */
@@ -31,7 +33,12 @@ export interface RequestContext {
   upstreamPath: string;
   /** Request headers to forward; middleware may add/remove entries. */
   requestHeaders: HeaderMap;
+  /** Empty until the body-reading stage runs (after rate limit and auth, so rejected requests are never buffered). */
   requestBody: Buffer;
+  /** Upstream attempts made by the proxy (0 if the request never reached it); for the access log. */
+  upstreamAttempts: number;
+  /** Origin of the last upstream target tried, or null; for the access log. */
+  upstreamTarget: string | null;
   /** Set by the terminal proxy handler or by a middleware that short-circuits. */
   response: GatewayResponse | null;
 }
@@ -52,6 +59,7 @@ export function gatewayError(status: number, code: string, message: string, extr
     headers: { "content-type": "application/json" },
     body: Buffer.from(JSON.stringify({ error: code, message, ...extra })),
     source: "gateway",
+    reason: message,
   };
 }
 
