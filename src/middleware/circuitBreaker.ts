@@ -1,5 +1,5 @@
 import type { CircuitBreakerConfig } from "../config/types.ts";
-import { gatewayError, type Middleware, type RequestContext } from "../context.ts";
+import type { Middleware, RequestContext } from "../context.ts";
 
 type BreakerState = "closed" | "open" | "half_open";
 
@@ -13,7 +13,11 @@ type BreakerState = "closed" | "open" | "half_open";
  *   open      -> requests are rejected without touching the upstream until
  *                `cooldownMs` has passed.
  *   half_open -> exactly one probe request is let through; success closes the
- *                breaker, failure re-opens it with a fresh cooldown.
+ *                breaker, failure re-opens it with a fresh cooldown. A probe
+ *                the client abandoned (499) proves nothing about recovery, so
+ *                it also re-opens with a fresh cooldown rather than closing:
+ *                clients often give up because the upstream is still slow,
+ *                and staying open is the side that protects the upstream.
  *
  * The breaker sits outside retry in the pipeline, so it judges the final
  * post-retry outcome: one client request counts as at most one failure.
@@ -48,7 +52,7 @@ export function createCircuitBreaker(config: CircuitBreakerConfig | null): Middl
       } finally {
         probeInFlight = false;
       }
-      if (isFailure(ctx)) {
+      if (isFailure(ctx) || isClientAbort(ctx)) {
         open();
       } else {
         state = "closed";
@@ -73,11 +77,23 @@ function isFailure(ctx: RequestContext): boolean {
   return ctx.response !== null && ctx.response.status >= 500;
 }
 
-/** Fast-fail response; `retry_after` and the header tell well-behaved clients when to come back. */
+/** 499: the client left before the upstream answered, so the outcome says nothing about upstream health. */
+function isClientAbort(ctx: RequestContext): boolean {
+  return ctx.response !== null && ctx.response.status === 499;
+}
+
+/**
+ * Fast-fail response; `retry_after` and the header tell well-behaved clients
+ * when to come back. Built directly rather than via gatewayError because the
+ * spec fixes the body to exactly {"error","retry_after"} with no `message`;
+ * the explanation still reaches the access log through `reason`.
+ */
 function rejectOpen(ctx: RequestContext, retryAfterSeconds: number): void {
-  const response = gatewayError(503, "service_unavailable", "circuit breaker is open; upstream is temporarily unavailable", {
-    retry_after: retryAfterSeconds,
-  });
-  response.headers["retry-after"] = String(retryAfterSeconds);
-  ctx.response = response;
+  ctx.response = {
+    status: 503,
+    headers: { "content-type": "application/json", "retry-after": String(retryAfterSeconds) },
+    body: Buffer.from(JSON.stringify({ error: "service_unavailable", retry_after: retryAfterSeconds })),
+    source: "gateway",
+    reason: "circuit breaker is open",
+  };
 }

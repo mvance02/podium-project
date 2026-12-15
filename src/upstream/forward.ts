@@ -24,7 +24,12 @@ const HOP_BY_HOP = new Set([
  */
 export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
   const url = joinUrl(target.url, ctx.upstreamPath);
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  // Not AbortSignal.timeout(): its timer cannot be cleared, so every finished
+  // request would stay in memory until the full timeout elapsed.
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  timer.unref();
+  const timeoutSignal = timeout.signal;
   const signal = AbortSignal.any([timeoutSignal, ctx.clientSignal]);
   const transport = url.protocol === "https:" ? https : http;
   const headers = buildUpstreamHeaders(ctx, url);
@@ -34,6 +39,7 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
     const settle = (response: GatewayResponse): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       resolve(response);
     };
     const fail = (reason: string): void => {
@@ -69,7 +75,7 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
         });
         res.on("error", (err) => fail(describeError(err)));
         res.on("end", () =>
-          settle({ status, headers: stripHopByHop(res.headers), body: Buffer.concat(chunks), source: "upstream" }),
+          settle({ status, headers: responseHeaders(ctx.method, res.headers), body: Buffer.concat(chunks), source: "upstream" }),
         );
         res.on("close", () => fail("upstream closed the connection mid-response"));
       },
@@ -109,6 +115,18 @@ function buildUpstreamHeaders(ctx: RequestContext, url: URL): HeaderMap {
   headers["x-forwarded-proto"] = "http";
   headers["x-request-id"] = ctx.requestId;
   headers["content-length"] = String(ctx.requestBody.length);
+  return headers;
+}
+
+/**
+ * The body is re-buffered, so content-length is normally recomputed downstream
+ * from it. A HEAD reply has no body, so its content-length is the only place
+ * the size of the GET representation survives and must be passed through.
+ */
+function responseHeaders(method: string, incoming: IncomingHttpHeaders): HeaderMap {
+  const headers = stripHopByHop(incoming);
+  const contentLength = incoming["content-length"];
+  if (method === "HEAD" && contentLength !== undefined) headers["content-length"] = contentLength;
   return headers;
 }
 
