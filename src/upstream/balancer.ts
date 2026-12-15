@@ -7,9 +7,50 @@ export interface Balancer {
 }
 
 /**
- * STUB (owned by the load-balancing agent): always the first healthy target.
- * Contract: implement round_robin and weighted_round_robin over healthy targets.
+ * Chooses a target per attempt. Unhealthy targets are filtered out on every
+ * pick, so an ejected target stops receiving traffic immediately and rejoins
+ * the rotation as soon as the health checker marks it healthy again. When no
+ * target is healthy, pick() returns null and the proxy fails closed with 503.
  */
 export function createBalancer(upstream: UpstreamConfig, health: HealthChecker): Balancer {
-  return { pick: () => upstream.targets.find((t) => health.isHealthy(t)) ?? null };
+  const healthyTargets = (): UpstreamTarget[] => upstream.targets.filter((t) => health.isHealthy(t));
+  const pick = upstream.balance === "weighted_round_robin" ? createWeightedRoundRobin() : createRoundRobin();
+  return { pick: () => pick(healthyTargets()) };
+}
+
+type Picker = (eligible: readonly UpstreamTarget[]) => UpstreamTarget | null;
+
+/** Plain rotation over whatever is currently eligible. */
+function createRoundRobin(): Picker {
+  let cursor = 0;
+  return (eligible) => {
+    if (eligible.length === 0) return null;
+    const target = eligible[cursor % eligible.length]!;
+    cursor = (cursor + 1) % eligible.length;
+    return target;
+  };
+}
+
+/**
+ * Smooth weighted round robin (nginx). Naive WRR sends `weight` requests in a
+ * row to the same target (a,a,a,b), which bursts load onto heavy targets; the
+ * smooth variant interleaves them (a,a,b,a for 3:1) while keeping the exact
+ * ratio. Each pick: every eligible target gains its weight, the highest wins,
+ * and the winner pays back the total eligible weight. Unhealthy targets are not
+ * in `eligible`, so they neither accumulate weight nor get chosen.
+ */
+function createWeightedRoundRobin(): Picker {
+  const currentWeight = new Map<UpstreamTarget, number>();
+  return (eligible) => {
+    let best: UpstreamTarget | null = null;
+    let total = 0;
+    for (const target of eligible) {
+      const weight = (currentWeight.get(target) ?? 0) + target.weight;
+      currentWeight.set(target, weight);
+      total += target.weight;
+      if (best === null || weight > currentWeight.get(best)!) best = target;
+    }
+    if (best !== null) currentWeight.set(best, currentWeight.get(best)! - total);
+    return best;
+  };
 }
