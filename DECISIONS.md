@@ -40,7 +40,9 @@ client ─▶ server.ts ─┬─ /health
 | Malformed config | Process exits 1 before listening, listing **every** problem with its YAML path. Unknown keys warn instead of failing, so forward-compatible configs still boot. |
 | 50 concurrent requests on a limited route | Node's event loop runs the limiter's check-and-record synchronously, so it is atomic without locks. A test fires 50 concurrent requests and asserts exactly N pass. |
 | Huge bodies | Request and upstream response bodies are capped at 10 MB (413 / 502) instead of exhausting memory. |
-| Path tricks | WHATWG URL parsing resolves `..` segments before routing, so `/api/public/../internal` cannot bypass `/api/internal`'s auth. Routes match on segment boundaries (`/api/users` ≠ `/api/usersettings`). |
+| Path tricks | `..` segments are resolved, `//` collapsed and unreserved escapes decoded *before* routing, and the same canonical path is forwarded, so `/api/x/../internal`, `/api//internal` and `/api/%69nternal` all hit `/api/internal`'s auth. Encoded `/` or `\` → 400. Routes match on segment boundaries (`/api/users` ≠ `/api/usersettings`). |
+| Misbehaving upstream | Invalid status lines, protocol upgrades and connections closed without a reply all become 502. Every upstream call settles exactly once, so nothing can hang a request or the breaker. |
+| Client disconnects | The upstream call and any pending retries are cancelled; logged as 499, never counted as an upstream failure. |
 | Shutdown | SIGINT/SIGTERM stop accepting connections, stop health-check timers, let in-flight requests finish, and force-exit after 10 s. |
 | Proxy hygiene | Hop-by-hop headers stripped both ways; `X-Forwarded-For/Host/Proto` and `X-Request-Id` added; keep-alive agent to upstreams. |
 
@@ -85,6 +87,24 @@ client ─▶ server.ts ─┬─ /health
 - When an envelope is configured, `Accept-Encoding` is dropped before forwarding so `$body` arrives uncompressed and parseable.
 - Dot-path writes reject `__proto__` / `constructor` / `prototype` (prototype-pollution guard). Reads follow own properties only.
 
+### Hardening from the adversarial review
+
+A fresh review agent was told to break the merged gateway and had to reproduce every claim. It found 9 issues; all are fixed, each with a regression test that fails on the old code:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | **Critical:** an upstream status line like `099` made `writeHead` throw in an unhandled promise and **killed the process** | `forward` maps invalid statuses to 502; a final `.catch` destroys only that connection |
+| 2 | A `101` upgrade or a silent hang-up left `forward()` pending forever, **wedging the breaker in half-open** (and freezing health probes) | `forward` and probes settle exactly once on every close path |
+| 3 | `/api//internal`, `/api/%69nternal` skipped a protected route and hit a broader unauthenticated one; `//api/internal` was parsed as host `api` | One canonical path for routing *and* forwarding; encoded `/` or `\` → 400; origin-form targets no longer resolved as relative URLs |
+| 4 | Header values like `gatewaykit — v2` (non-Latin-1) crashed or 500'd every request | RFC 9110 name/value validation at load time |
+| 5 | `0s` / huge durations disabled features or overflowed Node timers | Durations bounded to 1 ms … 2³¹−1 ms (`initial_delay` may be 0) |
+| 6 | Retries kept hammering a failing upstream after the client disconnected | Per-request client `AbortSignal` cancels the upstream call and the backoff; reported as 499 |
+| 7 | Credentials / query in a target URL were silently dropped | Rejected at load time with a clear error |
+| 8 | Non-ASCII route paths could never match | Route paths normalized like request paths |
+| 9 | `__proto__` mapping destinations failed at boot with a raw stack trace | Reported as a normal config error |
+
+Deliberately *not* changed: paths stay case-sensitive (RFC 3986), and `;` matrix parameters are passed through. Both are documented risks for upstreams that normalize differently.
+
 ## 5. Partially implemented / current state
 
 Every field in the sample config is implemented and covered by integration tests. Known gaps, all deliberate:
@@ -113,6 +133,6 @@ Built with Claude Code, deliberately orchestrated rather than "prompt and paste"
 3. **Contract-first core, written in the main session.** Config, router, pipeline, forwarder, mock upstream and test harness — plus a pass-through stub for every feature, already wired into the pipeline.
 4. **Parallel fan-out.** Four sub-agents ran at once, each in its own git worktree and branch, each owning disjoint files: (A) rate limiting + auth, (B) retry + circuit breaker, (C) load balancing + health checks, (D) transforms. Because the stubs fixed every signature up front, the branches merged without conflicts.
 5. **Integration with verification.** Branches merged one at a time with the full suite and typecheck after each, then a live smoke test against the real `gateway.yaml`.
-6. **Adversarial review.** A fresh agent was given the code (not my conclusions) and asked to break it: concurrency, failure modes, security. Confirmed findings were fixed in their own commits.
+6. **Adversarial review.** A fresh agent was given the code (not my conclusions) and asked to break it: concurrency, failure modes, security, with a reproduction required for every claim. It found 9 real issues, including a process crash. I fixed each one with a regression test and confirmed the tests fail on the pre-fix code. Writing those tests surfaced one more bug the reviewer missed (`//api/internal` parsed as a hostname).
 
 I reviewed every diff before merging and can walk through any line.

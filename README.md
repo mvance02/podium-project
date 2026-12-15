@@ -37,7 +37,7 @@ Mock upstream behaviour is selected by path segments, so it works behind any pre
 
 ## Run the tests
 ```bash
-npm test            # integration tests: real HTTP against in-process mock upstreams
+npm test            # 68 integration tests: real HTTP against in-process mock upstreams
 npm run typecheck   # strict TypeScript check (tsc --noEmit)
 ```
 Tests are self-contained: each suite starts its own mock upstreams and a gateway on ephemeral ports from its own inline config, so nothing needs to be running beforehand.
