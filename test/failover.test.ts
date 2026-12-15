@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
-import { send, startGateway, startMockUpstream, type MockUpstream, type RunningGateway } from "./helpers.ts";
+import { send, sleep, startGateway, startMockUpstream, type MockUpstream, type RunningGateway } from "./helpers.ts";
 
 /** A URL nothing listens on: binding then closing an ephemeral port gives connection refused. */
 async function closedPortUrl(): Promise<string> {
@@ -21,6 +21,8 @@ describe("retry failover", () => {
   before(async () => {
     live = await startMockUpstream("live");
     dead = await closedPortUrl();
+    const deadA = await closedPortUrl();
+    const deadB = await closedPortUrl();
     gw = await startGateway(`
 gateway:
   port: 8080
@@ -38,6 +40,13 @@ routes:
       targets: [{ url: "${dead}" }, { url: "${live.url}" }]
       balance: "round_robin"
     retry: { attempts: 2, backoff: "fixed", initial_delay: "10ms", on: [502] }
+  - path: "/all-down"
+    methods: ["GET"]
+    upstream:
+      targets: [{ url: "${deadA}" }, { url: "${deadB}" }]
+      balance: "round_robin"
+    health_check: { path: "/healthz", interval: "50ms", unhealthy_threshold: 1 }
+    retry: { attempts: 3, backoff: "fixed", initial_delay: "1s", on: [503] }
 `);
   });
   after(async () => {
@@ -52,5 +61,14 @@ routes:
   it("round_robin retries on an untried target even when concurrent requests move the cursor", async () => {
     const statuses = await Promise.all(Array.from({ length: 20 }, async () => (await send(`${gw.url}/rr/ok`)).status));
     assert.deepEqual(statuses.filter((s) => s !== 200), []);
+  });
+
+  it("returns no_healthy_upstream immediately instead of backing off", async () => {
+    await sleep(200); // let the health checker eject both targets
+    const started = Date.now();
+    const res = await send(`${gw.url}/all-down/ok`);
+    assert.equal(res.status, 503);
+    assert.equal(res.json()["error"], "no_healthy_upstream");
+    assert.ok(Date.now() - started < 500, `took ${Date.now() - started}ms; a 1s backoff must not run`);
   });
 });

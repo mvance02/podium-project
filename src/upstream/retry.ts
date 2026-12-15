@@ -10,31 +10,41 @@ import type { GatewayResponse } from "../context.ts";
 export const MAX_BACKOFF_MS = 30_000;
 
 /**
+ * The result of one attempt. `final` marks a failure that waiting cannot fix
+ * (e.g. no healthy target to send to), so it is returned at once instead of
+ * holding the client through backoff sleeps for an identical answer.
+ */
+export interface AttemptOutcome {
+  readonly response: GatewayResponse;
+  readonly final: boolean;
+}
+
+/**
  * Calls `attempt` up to `config.attempts` times in total, retrying only while
- * the status is one the route opted into (`config.on`). Because `forward`
- * never throws (timeouts are 504, connection errors 502), retry decisions are
- * purely status based. When attempts run out the last response is returned
- * unchanged so the client sees the real final failure.
+ * the status is one the route opted into (`config.on`) and the attempt was not
+ * final. Because `forward` never throws (timeouts are 504, connection errors
+ * 502), retry decisions are purely status based. When attempts run out the
+ * last response is returned unchanged so the client sees the real final failure.
  */
 export async function withRetry(
   config: RetryConfig | null,
-  attempt: () => Promise<GatewayResponse>,
+  attempt: () => Promise<AttemptOutcome>,
   clientSignal: AbortSignal,
 ): Promise<GatewayResponse> {
-  let response = await attempt();
-  if (config === null) return response;
-  for (let retry = 1; retry < config.attempts && config.on.includes(response.status); retry++) {
+  let outcome = await attempt();
+  if (config === null) return outcome.response;
+  for (let retry = 1; retry < config.attempts && !outcome.final && config.on.includes(outcome.response.status); retry++) {
     // A client that has gone away must not keep costing the upstream more attempts:
     // under overload that multiplies load exactly when the upstream is struggling.
-    if (clientSignal.aborted) return response;
+    if (clientSignal.aborted) return outcome.response;
     try {
       await sleep(backoffDelayMs(config, retry), undefined, { signal: clientSignal });
     } catch {
-      return response; // client disconnected during the backoff
+      return outcome.response; // client disconnected during the backoff
     }
-    response = await attempt();
+    outcome = await attempt();
   }
-  return response;
+  return outcome.response;
 }
 
 /**

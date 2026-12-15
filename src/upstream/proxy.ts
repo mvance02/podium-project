@@ -3,23 +3,24 @@ import type { RouteConfig, UpstreamTarget } from "../config/types.ts";
 import { gatewayError, type RequestContext } from "../context.ts";
 import type { Balancer } from "./balancer.ts";
 import { forward } from "./forward.ts";
-import { withRetry } from "./retry.ts";
+import { withRetry, type AttemptOutcome } from "./retry.ts";
 
 /**
  * Terminal pipeline stage: pick a target, forward, and retry per route config.
  * Targets this request already tried are passed to the balancer, so a retry
  * fails over to another instance instead of re-hitting the one that just failed.
+ * Having no healthy target is final: backing off would only delay the same 503.
  */
 export function createProxyHandler(route: RouteConfig, balancer: Balancer, agent: Agent) {
   return async (ctx: RequestContext): Promise<void> => {
     const tried = new Set<UpstreamTarget>();
-    ctx.response = await withRetry(route.retry, () => {
+    ctx.response = await withRetry(route.retry, async (): Promise<AttemptOutcome> => {
       const target = balancer.pick(tried);
       if (target === null) {
-        return Promise.resolve(gatewayError(503, "no_healthy_upstream", `no healthy upstream for ${route.path}`));
+        return { response: gatewayError(503, "no_healthy_upstream", `no healthy upstream for ${route.path}`), final: true };
       }
       tried.add(target);
-      return forward(target, ctx, route.upstream.timeoutMs, agent);
+      return { response: await forward(target, ctx, route.upstream.timeoutMs, agent), final: false };
     }, ctx.clientSignal);
   };
 }
