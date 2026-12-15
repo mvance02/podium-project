@@ -3,7 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { GatewayConfig, RouteConfig } from "./config/types.ts";
 import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "./context.ts";
 import { buildRoutePipeline, type RoutePipeline } from "./pipeline.ts";
-import { matchRoute, stripPrefix } from "./router.ts";
+import { canonicalizePath, hasAmbiguousEncoding, matchRoute, stripPrefix } from "./router.ts";
 
 /** Client request bodies are buffered (needed for retries and body transforms), so they are capped. */
 export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
@@ -81,16 +81,20 @@ async function handleRequest(
   pipelines: Map<RouteConfig, RoutePipeline>,
   startedAt: number,
 ): Promise<GatewayResponse> {
-  // WHATWG URL parsing also resolves "." / ".." segments, so "/api/public/../internal"
-  // is matched as "/api/internal" and cannot bypass that route's auth.
-  const url = new URL(req.url ?? "/", "http://gateway.local");
+  const url = parseRequestUrl(req.url ?? "/");
+  if (url === null) return gatewayError(400, "bad_request", "request target is not a valid URL");
   const method = (req.method ?? "GET").toUpperCase();
 
-  if (url.pathname === "/health") return healthResponse(method, startedAt);
+  if (hasAmbiguousEncoding(url.pathname)) {
+    return gatewayError(400, "bad_request", "encoded '/' or '\\' is not allowed in request paths");
+  }
+  const pathname = canonicalizePath(url.pathname);
 
-  const route = matchRoute(config.routes, url.pathname);
+  if (pathname === "/health") return healthResponse(method, startedAt);
+
+  const route = matchRoute(config.routes, pathname);
   const pipeline = route ? pipelines.get(route) : undefined;
-  if (!route || !pipeline) return gatewayError(404, "not_found", `no route matches ${url.pathname}`);
+  if (!route || !pipeline) return gatewayError(404, "not_found", `no route matches ${pathname}`);
   if (!route.methods.includes(method)) {
     const response = gatewayError(405, "method_not_allowed", `${method} is not allowed on ${route.path}`);
     response.headers["allow"] = route.methods.join(", ");
@@ -107,7 +111,7 @@ async function handleRequest(
     throw err;
   }
 
-  const forwardedPath = route.stripPrefix ? stripPrefix(url.pathname, route.path) : url.pathname;
+  const forwardedPath = route.stripPrefix ? stripPrefix(pathname, route.path) : pathname;
   const ctx: RequestContext = {
     requestId: headerValue(req.headers["x-request-id"]) ?? randomUUID(),
     req,
@@ -122,6 +126,21 @@ async function handleRequest(
   };
   await pipeline.handle(ctx);
   return ctx.response ?? gatewayError(500, "internal_error", "pipeline produced no response");
+}
+
+/**
+ * WHATWG URL parsing resolves "." / ".." segments, so "/api/public/../internal"
+ * is matched as "/api/internal" and cannot bypass that route's auth. Origin-form
+ * targets are appended to a fixed origin rather than resolved against it: as a
+ * relative reference, "//api/internal" would be read as host "api" with path
+ * "/internal", silently dropping "/api".
+ */
+function parseRequestUrl(target: string): URL | null {
+  try {
+    return target.startsWith("/") ? new URL(`http://gateway.local${target}`) : new URL(target, "http://gateway.local");
+  } catch {
+    return null;
+  }
 }
 
 function healthResponse(method: string, startedAt: number): GatewayResponse {
