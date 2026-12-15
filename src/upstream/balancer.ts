@@ -2,8 +2,11 @@ import type { UpstreamConfig, UpstreamTarget } from "../config/types.ts";
 import type { HealthChecker } from "./healthCheck.ts";
 
 export interface Balancer {
-  /** Returns the next target to use, or null when none are healthy. */
-  pick(): UpstreamTarget | null;
+  /**
+   * Returns the next target to use, avoiding `tried` (targets this request
+   * already used) while another healthy target exists; null when none are healthy.
+   */
+  pick(tried: ReadonlySet<UpstreamTarget>): UpstreamTarget | null;
 }
 
 /**
@@ -11,11 +14,22 @@ export interface Balancer {
  * pick, so an ejected target stops receiving traffic immediately and rejoins
  * the rotation as soon as the health checker marks it healthy again. When no
  * target is healthy, pick() returns null and the proxy fails closed with 503.
+ *
+ * A retry must fail over, and the shared rotation alone cannot guarantee that
+ * (smooth WRR 3:1 yields a,a,b,a; concurrent requests move the RR cursor), so
+ * the rotation runs over the healthy targets this request has not tried yet,
+ * falling back to all healthy targets only once every one was tried.
  */
 export function createBalancer(upstream: UpstreamConfig, health: HealthChecker): Balancer {
   const healthyTargets = (): UpstreamTarget[] => upstream.targets.filter((t) => health.isHealthy(t));
   const pick = upstream.balance === "weighted_round_robin" ? createWeightedRoundRobin() : createRoundRobin();
-  return { pick: () => pick(healthyTargets()) };
+  return { pick: (tried) => pick(preferUntried(healthyTargets(), tried)) };
+}
+
+/** Healthy targets not yet tried, or all healthy targets when every one was tried. */
+function preferUntried(healthy: readonly UpstreamTarget[], tried: ReadonlySet<UpstreamTarget>): readonly UpstreamTarget[] {
+  const untried = healthy.filter((t) => !tried.has(t));
+  return untried.length > 0 ? untried : healthy;
 }
 
 type Picker = (eligible: readonly UpstreamTarget[]) => UpstreamTarget | null;
