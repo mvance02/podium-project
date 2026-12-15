@@ -54,6 +54,12 @@ export function createGateway(config: GatewayConfig, options: GatewayOptions = {
           duration_ms: Math.round(performance.now() - started),
           client_ip: req.socket.remoteAddress,
         });
+      })
+      // Last line of defence: a failure while writing the response must cost one
+      // connection, never the whole process.
+      .catch((err: unknown) => {
+        log({ level: "error", msg: "failed to write response", error: String(err), path: req.url });
+        res.destroy();
       });
   });
 

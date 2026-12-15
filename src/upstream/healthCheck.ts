@@ -62,20 +62,34 @@ export function createHealthChecker(targets: readonly UpstreamTarget[], config: 
 }
 
 /**
- * One GET; resolves true for 2xx, false for anything else (status, timeout, or
- * connection error). Never rejects. The body is drained so the socket returns
- * to the keep-alive pool.
+ * One GET; resolves true for 2xx, false for anything else (status, timeout,
+ * connection error, upgrade, or a socket closed early). Never rejects and always
+ * settles - a probe that hangs would freeze that target's health forever,
+ * because probes never overlap. The body is drained so the socket returns to
+ * the keep-alive pool.
  */
 function probe(url: URL, timeoutMs: number, agent: Agent): Promise<boolean> {
   const isHttps = url.protocol === "https:";
   const transport = isHttps ? https : http;
   return new Promise((resolve) => {
+    let settled = false;
+    const settle = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
     const req = transport.get(url, { signal: AbortSignal.timeout(timeoutMs), agent: isHttps ? undefined : agent }, (res) => {
       const status = res.statusCode ?? 0;
-      res.on("error", () => resolve(false));
-      res.on("end", () => resolve(status >= 200 && status < 300));
+      res.on("error", () => settle(false));
+      res.on("end", () => settle(status >= 200 && status < 300));
+      res.on("close", () => settle(false));
       res.resume();
     });
-    req.on("error", () => resolve(false));
+    req.on("error", () => settle(false));
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      settle(false);
+    });
+    req.on("close", () => settle(false));
   });
 }

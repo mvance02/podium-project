@@ -16,9 +16,11 @@ const HOP_BY_HOP = new Set([
 ]);
 
 /**
- * Sends one request to one upstream target. Never throws for upstream problems:
- * a timeout becomes 504 and any connection/protocol failure becomes 502, so
- * retry and circuit-breaker logic can reason purely in status codes.
+ * Sends one request to one upstream target. Never throws and always settles:
+ * a timeout becomes 504; a connection failure, invalid status line, protocol
+ * upgrade, or a socket that closes without a complete response becomes 502.
+ * Retry and circuit-breaker logic can therefore reason purely in status codes,
+ * and no upstream behaviour can leave a request (or a half-open breaker probe) hanging.
  */
 export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
   const url = joinUrl(target.url, ctx.upstreamPath);
@@ -27,17 +29,30 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
   const headers = buildUpstreamHeaders(ctx, url);
 
   return new Promise((resolve) => {
-    const onFailure = (err: Error): void => {
-      resolve(
+    let settled = false;
+    const settle = (response: GatewayResponse): void => {
+      if (settled) return;
+      settled = true;
+      resolve(response);
+    };
+    const fail = (reason: string): void => {
+      settle(
         signal.aborted
           ? gatewayError(504, "upstream_timeout", `upstream did not respond within ${timeoutMs}ms`)
-          : gatewayError(502, "bad_gateway", `upstream request failed: ${describeError(err)}`),
+          : gatewayError(502, "bad_gateway", `upstream request failed: ${reason}`),
       );
     };
+
     const req = transport.request(
       url,
       { method: ctx.method, headers, signal, agent: url.protocol === "https:" ? undefined : agent },
       (res) => {
+        const status = res.statusCode ?? 0;
+        if (status < 100 || status > 599) {
+          res.destroy();
+          fail(`invalid upstream status code ${status}`);
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         res.on("data", (chunk: Buffer) => {
@@ -48,18 +63,20 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
           }
           chunks.push(chunk);
         });
-        res.on("error", onFailure);
-        res.on("end", () => {
-          resolve({
-            status: res.statusCode ?? 502,
-            headers: stripHopByHop(res.headers),
-            body: Buffer.concat(chunks),
-            source: "upstream",
-          });
-        });
+        res.on("error", (err) => fail(describeError(err)));
+        res.on("end", () =>
+          settle({ status, headers: stripHopByHop(res.headers), body: Buffer.concat(chunks), source: "upstream" }),
+        );
+        res.on("close", () => fail("upstream closed the connection mid-response"));
       },
     );
-    req.on("error", onFailure);
+    req.on("error", (err) => fail(describeError(err)));
+    // A 101 reply with no 'upgrade' listener destroys the socket silently; the gateway doesn't proxy upgrades.
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      fail("upstream attempted a protocol upgrade, which is not supported");
+    });
+    req.on("close", () => fail("upstream closed the connection without a response"));
     req.end(ctx.requestBody);
   });
 }
