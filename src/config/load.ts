@@ -289,7 +289,32 @@ function readRequestTransform(raw: Raw, path: string, issues: Issues): RequestTr
   const bodyMapping = body ? mapOptional(body, "mapping", bodyPath, issues, readStringMap) : null;
   if (bodyMapping) rejectUnsafeMappingPaths(bodyMapping, childPath(bodyPath, "mapping"), issues);
   if (headers === null) return null;
+  warnGatewayOwnedHeaders(headers, childPath(path, "headers"), issues);
   return { headers, bodyMapping };
+}
+
+/**
+ * Headers the forwarder overwrites on every upstream request, after request
+ * transforms have run (see buildUpstreamHeaders in upstream/forward.ts; keep
+ * this list in sync with it).
+ */
+const GATEWAY_OWNED_REQUEST_HEADERS = new Set([
+  "host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-request-id", "content-length",
+]);
+const GATEWAY_OWNED_NOTE = "set by the gateway on every upstream request; this entry has no effect";
+
+/**
+ * A request transform that adds or removes a gateway-owned header is valid
+ * YAML but silently does nothing, so the operator is warned instead of
+ * debugging why the upstream never sees their value.
+ */
+function warnGatewayOwnedHeaders(headers: HeaderTransform, path: string, issues: Issues): void {
+  for (const name of Object.keys(headers.add)) {
+    if (GATEWAY_OWNED_REQUEST_HEADERS.has(name.toLowerCase())) issues.warnings.push(`${path}.add.${name}: ${GATEWAY_OWNED_NOTE}`);
+  }
+  headers.remove.forEach((name, i) => {
+    if (GATEWAY_OWNED_REQUEST_HEADERS.has(name)) issues.warnings.push(`${path}.remove[${i}]: ${name} is ${GATEWAY_OWNED_NOTE}`);
+  });
 }
 
 function readResponseTransform(raw: Raw, path: string, issues: Issues): ResponseTransformConfig | null {

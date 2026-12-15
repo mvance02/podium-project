@@ -58,6 +58,24 @@ describe("config hardening (values that are valid YAML but unsafe at runtime)", 
     assert.equal(config.routes[0]?.path, "/api/caf%C3%A9");
   });
 
+  it("warns when a request transform targets a header the forwarder always overwrites", () => {
+    const { config, warnings } = parseConfig(withRoute(`    upstream: { url: "http://x" }
+    request_transform:
+      headers:
+        add: { X-Request-Id: "mine", X-Tenant: "a", Host: "evil" }
+        remove: [X-Custom, Content-Length]
+    response_transform:
+      headers:
+        add: { X-Request-Id: "fine on responses" }
+`));
+    assert.equal(config.routes.length, 1, "a warning, not an error");
+    assert.deepEqual(warnings, [
+      "routes[0].request_transform.headers.add.X-Request-Id: set by the gateway on every upstream request; this entry has no effect",
+      "routes[0].request_transform.headers.add.Host: set by the gateway on every upstream request; this entry has no effect",
+      "routes[0].request_transform.headers.remove[1]: content-length is set by the gateway on every upstream request; this entry has no effect",
+    ]);
+  });
+
   it("warns that a /health route can never be reached", () => {
     const { warnings } = parseConfig(`routes:\n  - { path: "/health", methods: [GET], upstream: { url: "http://x" } }\n`);
     assert.match(warnings.join("\n"), /reserved for the gateway's own health endpoint/);
