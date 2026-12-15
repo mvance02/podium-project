@@ -36,10 +36,9 @@ routes:${routes}
 
   function assertOpen(res: TestResponse): void {
     assert.equal(res.status, 503);
-    const body = res.json();
-    assert.equal(body["error"], "service_unavailable");
-    assert.ok(Number.isInteger(body["retry_after"]) && (body["retry_after"] as number) >= 1);
-    assert.equal(res.headers.get("retry-after"), String(body["retry_after"]));
+    const retryAfter = Number(res.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1);
+    assert.deepEqual(res.json(), { error: "service_unavailable", retry_after: retryAfter });
   }
 
   it("opens after threshold failures and rejects without hitting the upstream", async () => {

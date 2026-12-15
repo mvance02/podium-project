@@ -1,5 +1,5 @@
 import type { CircuitBreakerConfig } from "../config/types.ts";
-import { gatewayError, type Middleware, type RequestContext } from "../context.ts";
+import type { Middleware, RequestContext } from "../context.ts";
 
 type BreakerState = "closed" | "open" | "half_open";
 
@@ -73,11 +73,18 @@ function isFailure(ctx: RequestContext): boolean {
   return ctx.response !== null && ctx.response.status >= 500;
 }
 
-/** Fast-fail response; `retry_after` and the header tell well-behaved clients when to come back. */
+/**
+ * Fast-fail response; `retry_after` and the header tell well-behaved clients
+ * when to come back. Built directly rather than via gatewayError because the
+ * spec fixes the body to exactly {"error","retry_after"} with no `message`;
+ * the explanation still reaches the access log through `reason`.
+ */
 function rejectOpen(ctx: RequestContext, retryAfterSeconds: number): void {
-  const response = gatewayError(503, "service_unavailable", "circuit breaker is open; upstream is temporarily unavailable", {
-    retry_after: retryAfterSeconds,
-  });
-  response.headers["retry-after"] = String(retryAfterSeconds);
-  ctx.response = response;
+  ctx.response = {
+    status: 503,
+    headers: { "content-type": "application/json", "retry-after": String(retryAfterSeconds) },
+    body: Buffer.from(JSON.stringify({ error: "service_unavailable", retry_after: retryAfterSeconds })),
+    source: "gateway",
+    reason: "circuit breaker is open",
+  };
 }
