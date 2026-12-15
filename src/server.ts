@@ -23,6 +23,7 @@ export interface Gateway {
 const jsonLogger: Logger = (entry) => process.stdout.write(`${JSON.stringify(entry)}\n`);
 
 class BodyTooLargeError extends Error {}
+class ClientAbortedError extends Error {}
 
 /**
  * Builds the gateway HTTP server from a validated config. Each route's pipeline
@@ -39,7 +40,11 @@ export function createGateway(config: GatewayConfig, options: GatewayOptions = {
 
   const server = http.createServer((req, res) => {
     const started = performance.now();
-    handleRequest(req, config, pipelines, startedAt)
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) clientAbort.abort();
+    });
+    handleRequest(req, clientAbort.signal, config, pipelines, startedAt)
       .catch((err: unknown) => {
         log({ level: "error", msg: "unhandled gateway error", error: String(err), path: req.url });
         return gatewayError(500, "internal_error", "the gateway encountered an unexpected error");
@@ -77,6 +82,7 @@ export function createGateway(config: GatewayConfig, options: GatewayOptions = {
 
 async function handleRequest(
   req: IncomingMessage,
+  clientSignal: AbortSignal,
   config: GatewayConfig,
   pipelines: Map<RouteConfig, RoutePipeline>,
   startedAt: number,
@@ -108,6 +114,9 @@ async function handleRequest(
     if (err instanceof BodyTooLargeError) {
       return gatewayError(413, "payload_too_large", `request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes`);
     }
+    if (err instanceof ClientAbortedError) {
+      return gatewayError(499, "client_closed_request", "client disconnected while sending the request body");
+    }
     throw err;
   }
 
@@ -118,6 +127,7 @@ async function handleRequest(
     route,
     clientIp: req.socket.remoteAddress ?? "unknown",
     requestTime: new Date(),
+    clientSignal,
     method,
     upstreamPath: `${forwardedPath}${url.search}`,
     requestHeaders: { ...req.headers } as HeaderMap,
@@ -172,7 +182,11 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
       chunks.push(chunk);
     });
     req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    // A client that disconnects mid-upload is not a gateway fault; keep it out of error logs and 5xx counts.
+    req.on("error", () => reject(new ClientAbortedError()));
+    req.on("close", () => {
+      if (!req.complete) reject(new ClientAbortedError());
+    });
   });
 }
 

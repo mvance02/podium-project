@@ -25,6 +25,8 @@ export interface RequestContext {
   readonly clientIp: string;
   readonly requestTime: Date;
   readonly method: string;
+  /** Aborts when the client disconnects before its response is written; stops upstream work done on its behalf. */
+  readonly clientSignal: AbortSignal;
   /** Path (after strip_prefix) plus query string, sent to the upstream. */
   upstreamPath: string;
   /** Request headers to forward; middleware may add/remove entries. */

@@ -18,6 +18,6 @@ export function createProxyHandler(route: RouteConfig, balancer: Balancer, agent
         return Promise.resolve(gatewayError(503, "no_healthy_upstream", `no healthy upstream for ${route.path}`));
       }
       return forward(target, ctx, route.upstream.timeoutMs, agent);
-    });
+    }, ctx.clientSignal);
   };
 }

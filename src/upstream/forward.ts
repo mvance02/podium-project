@@ -24,7 +24,8 @@ const HOP_BY_HOP = new Set([
  */
 export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
   const url = joinUrl(target.url, ctx.upstreamPath);
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([timeoutSignal, ctx.clientSignal]);
   const transport = url.protocol === "https:" ? https : http;
   const headers = buildUpstreamHeaders(ctx, url);
 
@@ -36,11 +37,14 @@ export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: 
       resolve(response);
     };
     const fail = (reason: string): void => {
-      settle(
-        signal.aborted
-          ? gatewayError(504, "upstream_timeout", `upstream did not respond within ${timeoutMs}ms`)
-          : gatewayError(502, "bad_gateway", `upstream request failed: ${reason}`),
-      );
+      if (ctx.clientSignal.aborted) {
+        // nginx's 499: nobody will read this; it only feeds logs and must not count as an upstream failure.
+        settle(gatewayError(499, "client_closed_request", "client disconnected before the upstream responded"));
+      } else if (timeoutSignal.aborted) {
+        settle(gatewayError(504, "upstream_timeout", `upstream did not respond within ${timeoutMs}ms`));
+      } else {
+        settle(gatewayError(502, "bad_gateway", `upstream request failed: ${reason}`));
+      }
     };
 
     const req = transport.request(
