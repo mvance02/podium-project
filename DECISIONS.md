@@ -52,9 +52,47 @@ client ─▶ server.ts ─┬─ /health
 - **Client IP comes from the socket**, not `X-Forwarded-For`, which is client-controlled. Behind a trusted load balancer this would need a configurable trusted-proxy list.
 - **TypeScript without a build step.** Node ≥ 22.18 strips types natively; `tsc --noEmit` enforces strict types. Only erasable syntax is used (no enums/namespaces).
 
+### Per-feature calls
+
+**Rate limiting** (`middleware/rateLimit.ts`)
+- *Fixed window* is anchored at each client's first request, not the wall clock, so clients don't all reset at once. It still allows up to 2× the limit across a window edge (a test demonstrates this).
+- *Sliding window* is an exact timestamp log rather than the two-counter approximation: no estimation error, and memory is bounded at `requests` timestamps per key because denied requests aren't logged.
+- `per: global` means one bucket for the route, not the whole gateway. Stale buckets are swept lazily (at most once per window), so there's no background timer.
+- 429 responses carry `Retry-After`, `X-RateLimit-Limit` and `X-RateLimit-Remaining`; allowed responses carry the latter two.
+
+**Auth** (`middleware/auth.ts`)
+- Presented and configured keys are SHA-256'd, then compared with `timingSafeEqual` against every key without an early exit: no leak of key length, matching prefix, or which key matched.
+- The key header is removed before forwarding, so the gateway credential never reaches the upstream. A repeated key header is rejected rather than guessed at.
+
+**Retry** (`upstream/retry.ts`)
+- Status-based only (`forward` never throws). Exponential delay is `initial × 2^(n-1)`, capped at 30 s per wait. It is deterministic, with no jitter yet.
+- **Known risk:** retries replay non-idempotent requests (POST) whenever the status is in `on`, because the route explicitly opts in. A 502/504 after the upstream already acted could double-apply. Next step: retry only idempotent methods by default, or require an `Idempotency-Key`.
+- Each attempt re-picks a target, so on load-balanced routes retries fail over to another instance.
+
+**Circuit breaker** (`middleware/circuitBreaker.ts`)
+- closed → open after `threshold` failures (status ≥ 500, upstream or gateway-generated) inside a sliding `window`; open → half-open after `cooldown`; exactly one probe is allowed (the flag is set synchronously before any `await`). Concurrent requests during the probe get 503 with `retry_after: 1`.
+- Because it sits outside retry, one client request counts as at most one failure. Requests already in flight when it trips can't disturb the open/half-open cycle.
+
+**Load balancing + health checks** (`upstream/balancer.ts`, `upstream/healthCheck.ts`)
+- *Smooth* weighted round robin (the nginx algorithm): weights 3:1 give `a,a,b,a`, never bursts of `a,a,a`. Unhealthy targets are excluded from each pick, so they don't accumulate weight and get flooded when they recover.
+- Active probes only. Targets start healthy (serve immediately at boot), are ejected after `unhealthy_threshold` consecutive failures, and readmitted after one success. Probes never overlap per target, time out at min(interval, 5 s), and drain bodies to reuse sockets.
+- All targets unhealthy → fail closed with 503 `no_healthy_upstream` (no Envoy-style panic mode).
+
+**Transforms** (`middleware/transform.ts`)
+- Body mapping is a **projection**: the upstream receives a new object with only the mapped fields (a legacy API wants its own schema, not the client's fields plus extras). Missing sources are skipped, not written as `null`.
+- Empty or non-JSON bodies pass through unchanged. Only rewritten bodies get `content-type: application/json`.
+- Only `source: "upstream"` responses are enveloped/rewritten. Gateway errors keep the documented `{"error": ...}` shape.
+- When an envelope is configured, `Accept-Encoding` is dropped before forwarding so `$body` arrives uncompressed and parseable.
+- Dot-path writes reject `__proto__` / `constructor` / `prototype` (prototype-pollution guard). Reads follow own properties only.
+
 ## 5. Partially implemented / current state
 
-_(filled in after integration)_
+Every field in the sample config is implemented and covered by integration tests. Known gaps, all deliberate:
+- No streaming: bodies are buffered with a 10 MB cap.
+- No idempotency guard on retries (see above).
+- State (rate limits, breaker, balancer, health) is per process.
+- Health checks are active only, with no passive outlier detection and no "healthy threshold" (one success readmits a flapping target).
+- `$response_time` / `$body` resolve only in response transforms. In request transforms they are treated as literal strings / dot-paths.
 
 ## 6. What I'd build next
 

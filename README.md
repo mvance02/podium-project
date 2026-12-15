@@ -53,14 +53,14 @@ Tests are self-contained: each suite starts its own mock upstreams and a gateway
 | `global_timeout` / `upstream.timeout` → 504 | ✅ |
 | Upstream unreachable → 502 | ✅ |
 | Config validation with path-qualified errors | ✅ |
-| `global_rate_limit` / `rate_limit` (fixed & sliding window, per ip / global) | _pending merge_ |
-| `auth` (api_key) | _pending merge_ |
-| `retry` (fixed / exponential backoff, status codes) | _pending merge_ |
-| `circuit_breaker` | _pending merge_ |
-| `upstream.targets` + `balance` (round robin / weighted) | _pending merge_ |
-| `health_check` | _pending merge_ |
-| `request_transform` (headers, body mapping) | _pending merge_ |
-| `response_transform` (headers, envelope) | _pending merge_ |
+| `global_rate_limit` / `rate_limit` (fixed & sliding window, per ip / global) | ✅ |
+| `auth` (api_key) | ✅ |
+| `retry` (fixed / exponential backoff, status codes) | ✅ |
+| `circuit_breaker` | ✅ |
+| `upstream.targets` + `balance` (round robin / weighted) | ✅ |
+| `health_check` | ✅ |
+| `request_transform` (headers, body mapping) | ✅ |
+| `response_transform` (headers, envelope) | ✅ |
 
 ## Project layout
 ```
