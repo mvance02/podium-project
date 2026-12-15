@@ -5,6 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { parseConfig } from "../src/config/load.ts";
 import type { RequestContext } from "../src/context.ts";
 import { createBalancer } from "../src/upstream/balancer.ts";
+import { forward } from "../src/upstream/forward.ts";
 import { createHealthChecker } from "../src/upstream/healthCheck.ts";
 import { createProxyHandler } from "../src/upstream/proxy.ts";
 import { send, sleep, startGateway, startMockUpstream, type MockUpstream, type RunningGateway } from "./helpers.ts";
@@ -115,5 +116,19 @@ routes:
     assert.equal(ctx.response?.status, 200);
     assert.equal(ctx.upstreamAttempts, 2);
     assert.equal(ctx.upstreamTarget, new URL(live.url).origin);
+  });
+});
+
+describe("forward", () => {
+  it("keeps the upstream content-length on HEAD responses", async () => {
+    const upstream = http.createServer((_req, res) => res.writeHead(200, { "content-length": "1234" }).end());
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const agent = new http.Agent();
+    const target = { url: new URL(`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`), weight: 1 };
+    const res = await forward(target, testContext("HEAD", "/"), 1000, agent);
+    agent.destroy();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["content-length"], "1234");
   });
 });
