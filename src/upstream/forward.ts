@@ -1,10 +1,10 @@
-import http, { type Agent, type IncomingHttpHeaders } from "node:http";
-import https from "node:https";
+import type { Agent, IncomingHttpHeaders } from "node:http";
 import type { UpstreamTarget } from "../config/types.ts";
 import { gatewayError, type GatewayResponse, type HeaderMap, type RequestContext } from "../context.ts";
+import { requestOnce } from "./http.ts";
 
 /** Upstream responses larger than this are refused (502) instead of exhausting memory. */
-export const MAX_UPSTREAM_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_UPSTREAM_BODY_BYTES = 10 * 1024 * 1024;
 
 /**
  * Hop-by-hop headers describe a single TCP connection and must not be forwarded
@@ -22,79 +22,33 @@ const HOP_BY_HOP = new Set([
  * Retry and circuit-breaker logic can therefore reason purely in status codes,
  * and no upstream behaviour can leave a request (or a half-open breaker probe) hanging.
  */
-export function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
+export async function forward(target: UpstreamTarget, ctx: RequestContext, timeoutMs: number, agent: Agent): Promise<GatewayResponse> {
   const url = joinUrl(target.url, ctx.upstreamPath);
   // Not AbortSignal.timeout(): its timer cannot be cleared, so every finished
   // request would stay in memory until the full timeout elapsed.
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), timeoutMs);
   timer.unref();
-  const timeoutSignal = timeout.signal;
-  const signal = AbortSignal.any([timeoutSignal, ctx.clientSignal]);
-  const transport = url.protocol === "https:" ? https : http;
-  const headers = buildUpstreamHeaders(ctx, url);
+  const signal = AbortSignal.any([timeout.signal, ctx.clientSignal]);
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const settle = (response: GatewayResponse): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(response);
-    };
-    const fail = (reason: string): void => {
-      if (ctx.clientSignal.aborted) {
-        // nginx's 499: nobody will read this; it only feeds logs and must not count as an upstream failure.
-        settle(gatewayError(499, "client_closed_request", "client disconnected before the upstream responded"));
-      } else if (timeoutSignal.aborted) {
-        settle(gatewayError(504, "upstream_timeout", `upstream did not respond within ${timeoutMs}ms`));
-      } else {
-        settle(gatewayError(502, "bad_gateway", `upstream request failed: ${reason}`));
-      }
-    };
+  const outcome = await requestOnce(
+    url,
+    { method: ctx.method, headers: buildUpstreamHeaders(ctx, url), body: ctx.requestBody, signal, agent },
+    { maxBodyBytes: MAX_UPSTREAM_BODY_BYTES },
+  );
+  clearTimeout(timer);
 
-    const req = transport.request(
-      url,
-      { method: ctx.method, headers, signal, agent: url.protocol === "https:" ? undefined : agent },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (status < 100 || status > 599) {
-          res.destroy();
-          fail(`invalid upstream status code ${status}`);
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > MAX_UPSTREAM_BODY_BYTES) {
-            res.destroy(new Error(`upstream body exceeded ${MAX_UPSTREAM_BODY_BYTES} bytes`));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("error", (err) => fail(describeError(err)));
-        res.on("end", () =>
-          settle({ status, headers: responseHeaders(ctx.method, res.headers), body: Buffer.concat(chunks), source: "upstream" }),
-        );
-        res.on("close", () => fail("upstream closed the connection mid-response"));
-      },
-    );
-    req.on("error", (err) => fail(describeError(err)));
-    // A 101 reply with no 'upgrade' listener destroys the socket silently; the gateway doesn't proxy upgrades.
-    req.on("upgrade", (_res, socket) => {
-      socket.destroy();
-      fail("upstream attempted a protocol upgrade, which is not supported");
-    });
-    req.on("close", () => fail("upstream closed the connection without a response"));
-    req.end(ctx.requestBody);
-  });
-}
-
-/** Connection errors to dual-stack hosts arrive as an AggregateError with an empty message; the code is what matters. */
-function describeError(err: Error): string {
-  const code = (err as NodeJS.ErrnoException).code;
-  return [code, err.message].filter(Boolean).join(": ") || err.name;
+  if (outcome.kind === "response") {
+    return { status: outcome.status, headers: responseHeaders(ctx.method, outcome.headers), body: outcome.body, source: "upstream" };
+  }
+  if (ctx.clientSignal.aborted) {
+    // nginx's 499: nobody will read this; it only feeds logs and must not count as an upstream failure.
+    return gatewayError(499, "client_closed_request", "client disconnected before the upstream responded");
+  }
+  if (timeout.signal.aborted) {
+    return gatewayError(504, "upstream_timeout", `upstream did not respond within ${timeoutMs}ms`);
+  }
+  return gatewayError(502, "bad_gateway", `upstream request failed: ${outcome.reason}`);
 }
 
 /** Appends the (already prefix-stripped) request path to the target's base URL. */
