@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 
 /**
  * A tiny controllable upstream for tests and local demos. Behaviour is chosen by
@@ -90,7 +91,9 @@ function parseBody(body: string): unknown {
 }
 
 // `npm run mock` starts one upstream per port used by gateway.yaml (3001-3006).
-if (import.meta.main) {
+// Not `import.meta.main`: it is missing on Node 23.x and 24.0-24.1, which the
+// engines range allows, and there this block would silently start nothing.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const port of [3001, 3002, 3003, 3004, 3005, 3006]) {
     const upstream = await startMockUpstream(`mock-${port}`, port);
     process.stdout.write(`mock upstream ${upstream.name} listening on ${upstream.url}\n`);
